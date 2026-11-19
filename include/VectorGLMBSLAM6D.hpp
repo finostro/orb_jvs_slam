@@ -366,6 +366,7 @@ void print_map(const MapType & m)
 			std::vector<double> imuNoise_ = {1.6968e-4, 2.0e-3, 1.9393e-5, 3.0e-3}; /**< gyro noise density, accel noise density, gyro random walk, accel random walk */
 			double imuInitTime_ = 1.0; /**< IMU seconds from the first frame, assumed static: gravity direction and gyro bias */
 			std::vector<double> imuPriorSigmas_ = {0.05, 0.2, 0.01}; /**< frame 0 priors: velocity, accel bias, gyro bias */
+			double perturbImu_ = 0; /**< >0 (with imu): perturb the window by integrating IMU noise scaled by this instead of perturbTrans/perturbRot */
 			size_t visitedMaxEntries_ = 0; /**< >0: keep at most this many visited_ entries, dropping the lowest weights */
 			double isamDogleg_ = 0; /**< >0: iSAM2 uses Powell's dogleg with this initial trust-region radius instead of Gauss-Newton */
 			bool rebuildIsamOnResample_ = false; /**< when a component is given a hypothesis its iSAM2 does not hold, rebuild the iSAM2 from that hypothesis instead of updating the old one */
@@ -534,19 +535,41 @@ void print_map(const MapType & m)
 			std::cout << "imu: " << imuT_.size() << " samples, gravity " << imuParams_->n_gravity.transpose() << " gyro bias " << wm.transpose() << "\n";
 		}
 
-		/** preintegrated IMU from the stamp of keypose a to that of keypose b, zero-order hold */
-		gtsam::NonlinearFactor::shared_ptr imuFactor(VectorGLMBComponent6D &c, int a, int b)
+		/** add the IMU from time t to tb to pim, zero-order hold */
+		/** ns>0: add simulated IMU noise (imuNoise scaled by ns); drift holds the bias random walk (acc, gyro) */
+		void imuIntegrate(gtsam::PreintegratedCombinedMeasurements &pim, double t, double tb, double ns = 0, gtsam::Vector6 *drift = nullptr, int th = 0)
 		{
-			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, imuBias0_);
-			double t = c.poses_[a].stamp, tb = c.poses_[b].stamp;
 			size_t i = std::max<size_t>(std::upper_bound(imuT_.begin(), imuT_.end(), t) - imuT_.begin(), 1);
 			for (; t < tb; i++)
 			{
 				double tn = i < imuT_.size() ? std::min(imuT_[i], tb) : tb;
 				if (tn > t)
-					pim.integrateMeasurement(imuAcc_[i - 1], imuGyro_[i - 1], tn - t);
+				{
+					const double dt = tn - t;
+					gtsam::Vector3 a = imuAcc_[i - 1], w = imuGyro_[i - 1];
+					if (ns > 0)
+					{
+						const auto &q = config.imuNoise_;
+						auto g = [&] { return gaussianGenerators_[th](randomGenerators_[th]); };
+						for (int j = 0; j < 3; j++)
+						{
+							(*drift)[j] += g() * ns * q[3] * std::sqrt(dt);
+							(*drift)[3 + j] += g() * ns * q[2] * std::sqrt(dt);
+							a[j] += (*drift)[j] + g() * ns * q[1] / std::sqrt(dt);
+							w[j] += (*drift)[3 + j] + g() * ns * q[0] / std::sqrt(dt);
+						}
+					}
+					pim.integrateMeasurement(a, w, dt);
+				}
 				t = tn;
 			}
+		}
+
+		/** preintegrated IMU from the stamp of keypose a to that of keypose b */
+		gtsam::NonlinearFactor::shared_ptr imuFactor(VectorGLMBComponent6D &c, int a, int b)
+		{
+			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, imuBias0_);
+			imuIntegrate(pim, c.poses_[a].stamp, c.poses_[b].stamp);
 			return std::make_shared<gtsam::CombinedImuFactor>(a, velKey(a), b, velKey(b), biasKey(a), biasKey(b), pim);
 		}
 
@@ -583,8 +606,9 @@ void print_map(const MapType & m)
 				int k = K[i], kp = K[i - 1];
 				if (!c.current_estimate.exists(velKey(k)))
 				{
-					double dt = c.poses_[k].stamp - c.poses_[kp].stamp;
-					gtsam::Vector3 v = (c.poses_[k].pose.translation() - c.poses_[kp].pose.translation()) / dt;
+					auto pred = c.imuVelPred.find(k);
+					gtsam::Vector3 v = pred != c.imuVelPred.end() ? pred->second
+						: gtsam::Vector3((c.poses_[k].pose.translation() - c.poses_[kp].pose.translation()) / (c.poses_[k].stamp - c.poses_[kp].stamp));
 					c.new_nodes.insert(velKey(k), v);
 				}
 				if (!c.current_estimate.exists(biasKey(k)))
@@ -2167,6 +2191,8 @@ void print_map(const MapType & m)
 			config.imuNoise_ = node["imuNoise"].as<std::vector<double>>();
 		if (node["imuInitTime"])
 			config.imuInitTime_ = node["imuInitTime"].as<double>();
+		if (node["perturbImu"])
+			config.perturbImu_ = node["perturbImu"].as<double>();
 		if (node["imuPriorSigmas"])
 			config.imuPriorSigmas_ = node["imuPriorSigmas"].as<std::vector<double>>();
 		if (config.imuNoise_.size() != 4 || config.imuPriorSigmas_.size() != 3)
@@ -2680,7 +2706,23 @@ void print_map(const MapType & m)
 		}
 		gtsam::Pose3 displacement;
 
-		if (max_detection_time>0){
+		c.imuVelPred.clear();
+		const int m = max_detection_time;
+		if (config.imu_ && c.current_estimate.exists(velKey(m)) && c.current_estimate.exists(biasKey(m)))
+		{
+			// frames after the last associated one: IMU prediction from its pose, velocity and bias
+			gtsam::NavState state(c.poses_[m].pose, c.current_estimate.at<gtsam::Vector3>(velKey(m)));
+			auto bias = c.current_estimate.at<gtsam::imuBias::ConstantBias>(biasKey(m));
+			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, bias);
+			for (int k = m + 1; k < maxpose_; k++)
+			{
+				imuIntegrate(pim, c.poses_[k - 1].stamp, c.poses_[k].stamp);
+				auto s = pim.predict(state, bias);
+				c.poses_[k].pose = gtsam::Pose3(s.pose().rotation().normalized(), s.pose().translation());
+				c.imuVelPred[k] = s.velocity();
+			}
+		}
+		else if (max_detection_time>0){
 			displacement = c.poses_[max_detection_time-1].pose.transformPoseTo(c.poses_[max_detection_time].pose);
 			displacement = gtsam::Pose3( displacement.rotation().normalized() , displacement.translation() );
 			
@@ -2701,6 +2743,23 @@ void print_map(const MapType & m)
 				c.poses_[k].pose = current_pose;
 
 			}
+		}
+
+		if (config.perturbImu_ > 0 && config.imu_ && c.current_estimate.exists(velKey(startk)) && c.current_estimate.exists(biasKey(startk)))
+		{
+			// one sample of IMU noise integrated from startk; each pose moves by the noisy-vs-clean integration difference
+			gtsam::NavState s0(c.poses_[startk].pose, c.current_estimate.at<gtsam::Vector3>(velKey(startk)));
+			auto bias = c.current_estimate.at<gtsam::imuBias::ConstantBias>(biasKey(startk));
+			gtsam::PreintegratedCombinedMeasurements clean(imuParams_, bias), noisy(imuParams_, bias);
+			gtsam::Vector6 drift = gtsam::Vector6::Zero();
+			for (int k = startk + 1; k < maxpose_; k++)
+			{
+				imuIntegrate(clean, c.poses_[k - 1].stamp, c.poses_[k].stamp);
+				imuIntegrate(noisy, c.poses_[k - 1].stamp, c.poses_[k].stamp, config.perturbImu_, &drift, threadnum);
+				gtsam::Pose3 p = c.poses_[k].pose * clean.predict(s0, bias).pose().between(noisy.predict(s0, bias).pose());
+				c.poses_[k].pose = gtsam::Pose3(p.rotation().normalized(), p.translation());
+			}
+			return;
 		}
 
 		displacement = c.poses_[startk].pose.transformPoseTo(c.poses_[startk+1].pose);

@@ -144,6 +144,7 @@ struct VectorGLMBComponent6D {
 	std::vector<gtsam::NoiseModelFactor::shared_ptr> odometries_;
 	boost::bimap<int , int > odometry_indices;
 	boost::bimap<std::pair<int, int>, int> imu_indices; /**< imu: (keypose a, next keypose b) -> iSAM2 factor index */
+	std::map<int, gtsam::Vector3> imuVelPred; /**< imu: predicted velocity of the frames after the last associated one */
 	
 	std::vector<OrbslamMapPoint> landmarks_;
 	std::vector<double> landmarksResetProb_, landmarksInitProb_;
