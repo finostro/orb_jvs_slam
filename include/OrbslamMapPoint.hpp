@@ -61,6 +61,7 @@ namespace rfs
 
         PointType position;
         int numDetections_;
+        bool hasBirthDesc_ = false; /**< descriptor and scaleDesc hold the birth values (set by updateMetaStates) */
         int numFoV_;
         double sumLogMiss_ = 0; /**< sum of log(1-PD) over the keyposes whose FoV holds this landmark, when PD depends on the viewing angle */
         double visLogLik_ = 0, visLogMiss_ = 0; /**< visHMM: log-likelihood of the detection track, as associated and with every frame a miss */
@@ -91,8 +92,21 @@ namespace rfs
         float mfMaxDistance;
         float mfScaleRefDistance; /**< predictScale gives level 0 at this distance */
 
-        //hessian 
+        //hessian
         Eigen::Matrix<double, 3 , 3 > hessian;
+
+        /** updateMetaStates cache: results that depend only on the associated measurements (sig, n) and their scale bins */
+        struct MetaCache
+        {
+            std::vector<std::pair<int, int>> sig; // (k, nz) in iteration order
+            int n = -1;                           // numDetections_
+            ORBDescriptor desc;                   // majority descriptor
+            int maxDist = 0;                      // max left+right distance to desc
+            std::vector<int> bins;                // scale bin per measurement
+            std::vector<std::pair<int, ORBDescriptor>> scaleDesc;
+            int modeBin = 0;
+            int modeN = 0;
+        } meta_;
 
 
         int predictScale(double dist, OrbslamPose *pPose);

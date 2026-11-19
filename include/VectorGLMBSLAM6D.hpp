@@ -760,12 +760,33 @@ void print_map(const MapType & m)
 		{
 			return base * config.pdOctaveRatio_[std::clamp(D, -3, 3) + 3];
 		}
+		// log(PD), log(1-PD), log(PD/(1-PD)) of slot D at base PD_, the only base unless pdAngleTau
+		struct SlotLog
+		{
+			double pd, miss, odds;
+		};
+		std::array<SlotLog, 7> slotLog_{};
+		double logSlotPD(double base, int D) const
+		{
+			return base == config.PD_ ? slotLog_[std::clamp(D, -3, 3) + 3].pd : std::log(slotPD(base, D));
+		}
+		double logMissSlotPD(double base, int D) const
+		{
+			return base == config.PD_ ? slotLog_[std::clamp(D, -3, 3) + 3].miss : std::log(1 - slotPD(base, D));
+		}
+		double logOddsSlotPD(double base, int D) const
+		{
+			if (base == config.PD_)
+				return slotLog_[std::clamp(D, -3, 3) + 3].odds;
+			double pd = slotPD(base, D);
+			return std::log(pd / (1 - pd));
+		}
 		// sum of log(1-PD) over the octaves a landmark predicted at octave s can be detected at
 		double frameLogMiss(const OrbslamPose &pose, double base, int s) const
 		{
 			double m = 0;
 			for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
-				m += std::log(1 - slotPD(base, o - s));
+				m += logMissSlotPD(base, o - s);
 			return m;
 		}
 		int measOctave(const OrbslamPose &pose, int nz) const
@@ -782,7 +803,7 @@ void print_map(const MapType & m)
 		{
 			double pd = basePD(pose, lm);
 			if (multiOctave())
-				pd = slotPD(pd, octave - geomScale(pose, lm));
+				return logOddsSlotPD(pd, octave - geomScale(pose, lm));
 			return std::log(pd / (1 - pd));
 		}
 		double fovPD(const OrbslamPose &pose, int fovIdx) const
@@ -923,6 +944,11 @@ void print_map(const MapType & m)
 				return false;
 			size_t i = lm.id - c.landmarks_[0].id;
 			return i >= c.lmInGraph.size() || !c.lmInGraph[i];
+		}
+		/** unassociated and born outside the window: not a FoV candidate (fovCandidates), so nothing reads its position, normal or descriptors */
+		bool idleBirth(const VectorGLMBComponent6D &c, const OrbslamMapPoint &lm) const
+		{
+			return lm.numDetections_ == 0 && (lm.birthTime_ > c.poses_[maxpose_ - 1].stamp || lm.birthTime_ < c.poses_[minpose_].stamp);
 		}
 
 		/** maxRelDepthSigma: admit landmarks whose position is determined, and drop admitted ones the optimiser has moved to where it is not (twice the threshold, to avoid flipping) */
@@ -1147,6 +1173,17 @@ void print_map(const MapType & m)
 
 		/** scaleDescriptors: per-bin descriptors and refD of lm from its current associations */
 		void rebuildScaleDesc(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
+		/** majority descriptor of each scale bin of the measurements meas (bins[j] for meas[j]), sorted by bin; returns the most detected bin (first on ties) and its count */
+		int buildScaleDesc(const VectorGLMBComponent6D &c, const std::vector<std::pair<int, int>> &meas, const std::vector<int> &bins,
+						   std::vector<std::pair<int, ORBDescriptor>> &out, int &modeN) const;
+		static double modeLevel0(const std::vector<int> &bins, const std::vector<double> &lvl0, int modeBin)
+		{
+			double s = 0;
+			for (size_t j = 0; j < bins.size(); j++)
+				if (bins[j] == modeBin)
+					s += lvl0[j];
+			return s;
+		}
 
 		/** true if landmark lmId is a gated candidate of measurement nz at pose k (only within [minpose_, maxpose_)) */
 		bool isCandidate(VectorGLMBComponent6D &c, int k, int nz, int lmId);
@@ -1278,7 +1315,7 @@ void print_map(const MapType & m)
 			boost::bimap<std::pair<int, int>, int> imu_indices;
 		};
 		std::unordered_map<uint64_t, IsamState> isamCache_; /**< isamCacheSize: by daHash of the hypothesis */
-		size_t resampleHeld_ = 0, resampleCached_ = 0, resampleRebuilt_ = 0, resampleStale_ = 0;
+		std::atomic<size_t> resampleHeld_{0}, resampleCached_{0}, resampleRebuilt_{0}, resampleStale_{0};
 		std::atomic<size_t> lmDemoted_{0}, lmGatedLast_{0}; /**< gate_stats.csv: landmarks dropped from iSAM2 so far, gated landmarks in the last weighted component */
 		
 		EstimateWeight gt_est;
@@ -1474,8 +1511,19 @@ void print_map(const MapType & m)
 									const std::vector<
 										VectorGLMBComponent6D::FrameBimap> &da)
 	{
-		// update bimaps!!!
-		c.DA_bimap_ = da;
+		// update bimaps!!! (a component often draws the hypothesis it already holds)
+		// compared through the right view so the order of a landmark's measurements matches as well
+		auto sameFrame = [](const VectorGLMBComponent6D::FrameBimap &a, const VectorGLMBComponent6D::FrameBimap &b)
+		{
+			return a.size() == b.size() && std::equal(a.right.begin(), a.right.end(), b.right.begin(),
+													  [](const auto &x, const auto &y) { return x.first == y.first && x.second == y.second; });
+		};
+		if (c.DA_bimap_.size() != da.size())
+			c.DA_bimap_ = da;
+		else
+			for (size_t k = 0; k < da.size(); k++)
+				if (!sameFrame(c.DA_bimap_[k], da[k]))
+					c.DA_bimap_[k] = da[k];
 
 		// update the numdetections
 		for (auto &mp : c.landmarks_)
@@ -1600,11 +1648,21 @@ void print_map(const MapType & m)
 		if (config.dumpIndeterminate_ > 0)
 			for (auto &c : components_)
 				heldHash.push_back(daHash(c.DA_bimap_));
+		std::vector<decltype(visited_.begin())> da1s, da2s;
+		for (size_t i = 0; i < components_.size(); i++)
+		{
+			da1s.push_back(probs_to_iterator.lower_bound(r1)->second);
+			da2s.push_back(probs_to_iterator.lower_bound(r2)->second);
+			r1 = fmod(r1 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
+			r2 = fmod(r2 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
+		}
+		// components are independent; the diagnostic csv and crossover stay sequential
+		#pragma omp parallel for schedule(dynamic) if (config.dumpIndeterminate_ == 0 && !config.doCrossover)
 		for (int i = 0; i < components_.size(); i++)
 		{
 			auto &c = components_[i];
-			auto  da1 = probs_to_iterator.lower_bound(r1)->second;
-			auto  da2 = probs_to_iterator.lower_bound(r2)->second;
+			auto  da1 = da1s[i];
+			auto  da2 = da2s[i];
 			if (config.dumpIndeterminate_ > 0)
 			{
 				// diagnostic: associations that differ between the component's DA (what its iSAM2 holds) and the one it is given
@@ -1694,9 +1752,6 @@ void print_map(const MapType & m)
 			}
 
 			// std::cout  << "sample w: " << da1->second.weight << " j " << j  << " r " << r1 <<" prob "  << probs[j]<< "\n";
-
-			r1 = fmod(r1 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
-			r2 = fmod(r2 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
 		}
 	}
 
@@ -2156,6 +2211,11 @@ void print_map(const MapType & m)
 			config.pdOctaveRatio_ = node["pdOctaveRatio"].as<std::vector<double>>();
 			if (config.pdOctaveRatio_.size() != 7 || !config.predictScale_)
 				throw std::runtime_error("pdOctaveRatio needs 7 values and predictScale");
+			for (int D = -3; D <= 3; D++)
+			{
+				double pd = slotPD(config.PD_, D);
+				slotLog_[D + 3] = {std::log(pd), std::log(1 - pd), std::log(pd / (1 - pd))};
+			}
 		}
 		if (node["pdAngleTau"])
 		{
@@ -3013,6 +3073,14 @@ void print_map(const MapType & m)
 
 		traceRows_.assign(components_.size(), TraceRow());
 		twinDiag_.assign(components_.size(), {});
+		// each component's hypothesis, applied to visited_ and the best state after the loop in component order (not thread arrival order)
+		struct Pending
+		{
+			bool valid = false;
+			std::pair<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight> pair;
+			uint64_t hash = 0;
+		};
+		std::vector<Pending> pending(components_.size());
 		#pragma omp parallel for schedule(static)
 		for (int i = 0; i < components_.size(); i++)
 		{
@@ -3038,12 +3106,6 @@ void print_map(const MapType & m)
 
 
 
-			bool inserted;
-			std::map<
-			std::vector<VectorGLMBComponent6D::FrameBimap>,
-			EstimateWeight>::iterator it;
-
-
 			perturbTraj(c);
 			moveBirth(c);
 
@@ -3064,10 +3126,6 @@ void print_map(const MapType & m)
 				for (auto &probs : c.DAProbs_[fk])
 					if (probs.i.size() > 1)
 						trace_row.frontier_n_candidates_nonclutter++;
-			}
-			for (int p = 0; p < maxpose_; p++)
-			{
-				c.prevDA_bimap_[p] = c.DA_bimap_[p];
 			}
 			double expectedChange = 0;
 
@@ -3283,11 +3341,21 @@ void print_map(const MapType & m)
 							  << termcolor::reset;
 			
 			checkGraph(c);
-			#pragma omp critical(insert)
-			{
-			}
+			pending[i] = {true, std::move(pair), pairHash};
+		}
 
-			// isamCacheSize: copy the solver outside the critical section, only when it will enter the cache
+		for (int i = 0; i < components_.size(); i++)
+		{
+			if (!pending[i].valid)
+				continue;
+			auto &c = components_[i];
+			auto &pair = pending[i].pair;
+			auto &to_insert = pair.second;
+			const uint64_t pairHash = pending[i].hash;
+			bool inserted;
+			std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight>::iterator it;
+
+			// isamCacheSize: copy the solver only when it will enter the cache
 			auto cacheMin = [this]() {
 				auto m = isamCache_.begin();
 				for (auto e = isamCache_.begin(); e != isamCache_.end(); ++e)
@@ -3299,13 +3367,11 @@ void print_map(const MapType & m)
 			IsamState state;
 			if (config.isamCacheSize_ > 0)
 			{
-				#pragma omp critical(bestweight)
 				cacheState = !isamCache_.count(pairHash) && (isamCache_.size() < config.isamCacheSize_ || c.logweight_ > cacheMin()->second.weight);
 				if (cacheState)
 					state = {c.logweight_, std::make_shared<gtsam::ISAM2>(*c.isam), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
 			}
 
-			#pragma omp critical(bestweight)
 			{
 				if (cacheState && isamCache_.emplace(pairHash, std::move(state)).second && isamCache_.size() > config.isamCacheSize_)
 					isamCache_.erase(cacheMin());
@@ -3324,7 +3390,7 @@ void print_map(const MapType & m)
 					if (!visitedTombstones_.empty() && visitedTombstones_.count(pairHash))
 						inserted = false;
 					else
-						std::tie(it, inserted) = visited_.insert(pair);
+						std::tie(it, inserted) = visited_.insert(std::move(pair));
 					insertionP_ = insertionP_ * 0.99;
 					if (inserted){
 						insertionP_ += 0.01;
@@ -3500,12 +3566,12 @@ void print_map(const MapType & m)
 					{
 						int o = measOctave(c.poses_[k], r.first->second);
 						detected |= 1 << o;
-						pd_logw += std::log(slotPD(base, o - s));
+						pd_logw += logSlotPD(base, o - s);
 					}
 					if (c.landmarks_[c.poses_[k].fov_[lm] - c.landmarks_[0].id].numDetections_ > 0)
 						for (int o = std::max(0, s - 3); o <= std::min(c.poses_[k].mnScaleLevels - 1, s + 3); o++)
 							if (!(detected & (1 << o)))
-								pd_logw += std::log(1 - slotPD(base, o - s));
+								pd_logw += logMissSlotPD(base, o - s);
 				}
 				continue;
 			}
@@ -4324,7 +4390,7 @@ void print_map(const MapType & m)
 				if (multiOctave())
 				{
 					detected |= 1 << o;
-					t.pd += std::log(slotPD(pose.fov_pd[fi], o - s));
+					t.pd += logSlotPD(pose.fov_pd[fi], o - s);
 				}
 			}
 			if (lm.numDetections_ == 0)
@@ -4333,7 +4399,7 @@ void print_map(const MapType & m)
 			{
 				for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
 					if (!(detected & (1 << o)))
-						t.miss += std::log(1 - slotPD(pose.fov_pd[fi], o - s));
+						t.miss += logMissSlotPD(pose.fov_pd[fi], o - s);
 			}
 			else if (c.DA_bimap_[k].right.count(lm.id) > 0)
 				t.pd += std::log(fovPD(pose, fi));
@@ -4352,53 +4418,63 @@ void print_map(const MapType & m)
 		return t;
 	}
 
+	inline int VectorGLMBSLAM6D::buildScaleDesc(const VectorGLMBComponent6D &c, const std::vector<std::pair<int, int>> &meas, const std::vector<int> &bins,
+												std::vector<std::pair<int, ORBDescriptor>> &out, int &modeN) const
+	{
+		thread_local std::vector<int> ub, n;
+		thread_local std::vector<BitCounts256> cnt;
+		ub.assign(bins.begin(), bins.end());
+		std::sort(ub.begin(), ub.end());
+		ub.erase(std::unique(ub.begin(), ub.end()), ub.end());
+		n.assign(ub.size(), 0);
+		cnt.assign(ub.size(), BitCounts256());
+		for (size_t j = 0; j < meas.size(); j++)
+		{
+			int b = std::lower_bound(ub.begin(), ub.end(), bins[j]) - ub.begin();
+			auto &pose = c.poses_[meas[j].first];
+			auto &m = pose.matches_left_to_right[meas[j].second];
+			n[b]++;
+			cnt[b].add(pose.descriptors_left[m.queryIdx]);
+			cnt[b].add(pose.descriptors_right[m.trainIdx]);
+		}
+		out.clear();
+		int mode = 0;
+		for (size_t b = 0; b < ub.size(); b++)
+		{
+			out.push_back({ub[b], cnt[b].greaterThan(n[b])});
+			if (n[b] > n[mode])
+				mode = b;
+		}
+		modeN = n[mode];
+		return ub[mode];
+	}
+
 	inline void VectorGLMBSLAM6D::rebuildScaleDesc(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
 	{
-		struct BinAcc
-		{
-			int bin;
-			int n = 0;
-			double level0 = 0;
-			std::array<int, 256> cnt{};
-		};
-		thread_local std::vector<BinAcc> acc;
-		acc.clear();
+		thread_local std::vector<std::pair<int, int>> meas;
+		thread_local std::vector<int> bins;
+		thread_local std::vector<double> lvl0;
+		lm.hasBirthDesc_ = false;
+		meas.clear(), bins.clear(), lvl0.clear();
 		for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
 			for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
 			{
 				auto &pose = c.poses_[*kIt];
-				auto &m = pose.matches_left_to_right[r.first->second];
-				int level = pose.keypoints_left[m.queryIdx].octave;
+				int level = pose.keypoints_left[pose.matches_left_to_right[r.first->second].queryIdx].octave;
 				double depth = (lm.position - pose.pose.translation()).norm();
-				int bin = scaleBin(pose, depth, level);
-				auto a = std::find_if(acc.begin(), acc.end(), [&](const BinAcc &x) { return x.bin == bin; });
-				if (a == acc.end())
-					a = acc.insert(acc.end(), BinAcc{bin});
-				a->n++;
-				a->level0 += depth * pose.mvScaleFactors[level];
-				auto &dl = pose.descriptors_left[m.queryIdx].desc, &dr = pose.descriptors_right[m.trainIdx].desc;
-				for (int i = 0; i < 256; i++)
-					a->cnt[i] += dl[i] + dr[i];
+				meas.push_back({*kIt, r.first->second});
+				bins.push_back(scaleBin(pose, depth, level));
+				lvl0.push_back(depth * pose.mvScaleFactors[level]);
 			}
-		if (acc.empty())
+		if (meas.empty())
 		{
 			resetScaleDesc(lm);
 			return;
 		}
-		std::sort(acc.begin(), acc.end(), [](const BinAcc &a, const BinAcc &b) { return a.bin < b.bin; });
-		lm.scaleDesc.clear();
-		const BinAcc *mode = &acc[0];
-		for (auto &a : acc)
-		{
-			ORBDescriptor d;
-			for (int i = 0; i < 256; i++)
-				d.desc[i] = a.cnt[i] > a.n;
-			lm.scaleDesc.push_back({a.bin, d});
-			if (a.n > mode->n)
-				mode = &a;
-		}
+		int modeN;
+		int modeBin = buildScaleDesc(c, meas, bins, lm.scaleDesc, modeN);
 		if (config.predictScaleNoMargin_)
-			lm.mfScaleRefDistance = mode->level0 / mode->n;
+			lm.mfScaleRefDistance = modeLevel0(bins, lvl0, modeBin) / modeN;
 	}
 
 	inline bool VectorGLMBSLAM6D::isCandidate(VectorGLMBComponent6D &c, int k, int nz, int lmId)
@@ -5245,129 +5321,127 @@ void print_map(const MapType & m)
 	}
 	inline void VectorGLMBSLAM6D::updateMetaStates(VectorGLMBComponent6D &c)
 	{
-		const std::bitset<256> lowWord(~0ULL);
-		std::vector<int> avg_desc;
-		std::vector<ORBDescriptor*> descriptors;
-		std::vector<int> distances_bef, distances_after;
+		thread_local std::vector<std::pair<int, int>> sig;
+		thread_local std::vector<int> bins;
+		thread_local std::vector<double> lvl0;
 
 		for (auto &map_point : c.landmarks_)
+		{
+			if (idleBirth(c, map_point))
+				continue;
+			auto &mc = map_point.meta_;
+			if (map_point.numDetections_ > 0)
 			{
+				map_point.hasBirthDesc_ = false;
+				map_point.normalVector.setZero();
+				double avg_depth = 0;
+				double max_depth = 0;
+				double min_depth = std::numeric_limits<double>::infinity();
+				int max_dist_bef = 0;
+				sig.clear(), bins.clear(), lvl0.clear();
 
-				if (map_point.numDetections_ >0){
-					
-					avg_desc.assign(256, 0);
-					map_point.normalVector.setZero();
-					double avg_depth=0;
-					double max_depth=0;
-					double min_depth= std::numeric_limits<double>::infinity();
-					int max_dist_bef = 0 ;
-
-					descriptors.clear();
-					distances_bef.clear();
-					distances_after.clear();
-
-
-					// each associated measurement once
-					for (auto kIt = map_point.is_detected.begin(); kIt != map_point.is_detected.end(); kIt = map_point.is_detected.upper_bound(*kIt))
-					for (auto r = c.DA_bimap_[*kIt].right.equal_range(map_point.id); r.first != r.second; ++r.first){
+				// each associated measurement once
+				for (auto kIt = map_point.is_detected.begin(); kIt != map_point.is_detected.end(); kIt = map_point.is_detected.upper_bound(*kIt))
+					for (auto r = c.DA_bimap_[*kIt].right.equal_range(map_point.id); r.first != r.second; ++r.first)
+					{
 						int k = *kIt;
 						int nz = r.first->second;
-						int nl = c.poses_[k].matches_left_to_right[nz].queryIdx;
-						int nr = c.poses_[k].matches_left_to_right[nz].trainIdx;
-						auto &desc_left = c.poses_[k].descriptors_left[nl];
-						auto &desc_right = c.poses_[k].descriptors_right[nr];
-						distances_bef.push_back(ORBDescriptor::distance(map_point.descriptor , desc_left));
-						distances_bef.push_back(ORBDescriptor::distance(map_point.descriptor , desc_right));
-						int d =ORBDescriptor::distance(map_point.descriptor , desc_left) + ORBDescriptor::distance(map_point.descriptor , desc_right);
-
-						if (max_dist_bef < d){
-							max_dist_bef = d;
-						}
-						// assert(d <=200);
-
-
-						descriptors.push_back(&c.poses_[k].descriptors_left[nl]);
-						descriptors.push_back(&c.poses_[k].descriptors_right[nr]);
-						for (int w = 0; w < 4; w++)
+						auto &pose = c.poses_[k];
+						int nl = pose.matches_left_to_right[nz].queryIdx;
+						sig.push_back({k, nz});
+						if (!config.scaleDescriptors_)
 						{
-							unsigned long long left_bits = ((desc_left.desc >> (64 * w)) & lowWord).to_ullong();
-							unsigned long long right_bits = ((desc_right.desc >> (64 * w)) & lowWord).to_ullong();
-							for (int b = 0; b < 64; b++)
-								avg_desc[64 * w + b] += ((left_bits >> b) & 1) + ((right_bits >> b) & 1);
+							int d = ORBDescriptor::distance(map_point.descriptor, pose.descriptors_left[nl]) + ORBDescriptor::distance(map_point.descriptor, pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]);
+							max_dist_bef = std::max(max_dist_bef, d);
 						}
 						Eigen::Vector3d lmpos = map_point.position;
-						Eigen::Vector3d poset = c.poses_[k].pose.translation();
-						int level = c.poses_[k].keypoints_left[nl].octave;
-						double depth = (lmpos-poset).norm();
-						if (max_depth<depth){
-							max_depth = depth;
-						}
-						if (min_depth > depth){
+						Eigen::Vector3d poset = pose.pose.translation();
+						int level = pose.keypoints_left[nl].octave;
+						double depth = (lmpos - poset).norm();
+						max_depth = std::max(max_depth, depth);
+						if (min_depth > depth)
 							min_depth = depth;
+						avg_depth += depth * pose.mvScaleFactors[level];
+						map_point.normalVector += (lmpos - poset).normalized();
+						if (config.scaleDescriptors_)
+						{
+							bins.push_back(scaleBin(pose, depth, level));
+							lvl0.push_back(depth * pose.mvScaleFactors[level]);
 						}
-						avg_depth +=depth*c.poses_[k].mvScaleFactors[level];
-						map_point.normalVector += (lmpos-poset).normalized();
-
 					}
-					avg_depth = avg_depth/map_point.numDetections_;
-					map_point.mfMaxDistance = std::max( 1.8*avg_depth , 1.3*max_depth);
-					map_point.mfScaleRefDistance = config.predictScaleNoMargin_ ? avg_depth : map_point.mfMaxDistance;
-					//assert(map_point.mfMaxDistance<10.0);
-					map_point.mfMinDistance = std::min(map_point.mfMaxDistance / c.poses_[0].mvScaleFactors[ c.poses_[0].mnScaleLevels - 1] * 0.4 , 0.6*min_depth);
-					if (config.maxDistanceFactor_ > 0)
-						map_point.mfMaxDistance = std::max(config.maxDistanceFactor_ * avg_depth, 1.05 * max_depth);
+				avg_depth = avg_depth / map_point.numDetections_;
+				map_point.mfMaxDistance = std::max(1.8 * avg_depth, 1.3 * max_depth);
+				map_point.mfScaleRefDistance = config.predictScaleNoMargin_ ? avg_depth : map_point.mfMaxDistance;
+				map_point.mfMinDistance = std::min(map_point.mfMaxDistance / c.poses_[0].mvScaleFactors[c.poses_[0].mnScaleLevels - 1] * 0.4, 0.6 * min_depth);
+				if (config.maxDistanceFactor_ > 0)
+					map_point.mfMaxDistance = std::max(config.maxDistanceFactor_ * avg_depth, 1.05 * max_depth);
 
-					assert(max_depth < map_point.mfMaxDistance);
-					assert(min_depth > map_point.mfMinDistance);
+				assert(max_depth < map_point.mfMaxDistance);
+				assert(min_depth > map_point.mfMinDistance);
 
-					ORBDescriptor newDesc ;
-
-					
-						
-					for(int i=0;i<256;i++){
-						newDesc.desc[i] = avg_desc[i]>map_point.numDetections_;
+				// the majority descriptor depends only on the associated measurements
+				bool same = mc.n == map_point.numDetections_ && mc.sig == sig;
+				if (!same)
+				{
+					BitCounts256 cnt;
+					for (auto [k, nz] : sig)
+					{
+						auto &m = c.poses_[k].matches_left_to_right[nz];
+						cnt.add(c.poses_[k].descriptors_left[m.queryIdx]);
+						cnt.add(c.poses_[k].descriptors_right[m.trainIdx]);
 					}
-					
-					int ii=0;
-					int max_dist = 0;
-					for (int ndesc=1; ndesc < descriptors.size() ; ndesc+=2){
-						int d = ORBDescriptor::distance(newDesc , *descriptors[ndesc])+ORBDescriptor::distance(newDesc , *descriptors[ndesc-1]);
-						if (d>max_dist){
-							max_dist = d;
+					mc.desc = cnt.greaterThan(map_point.numDetections_);
+					mc.maxDist = 0;
+					for (auto [k, nz] : sig)
+					{
+						auto &m = c.poses_[k].matches_left_to_right[nz];
+						int d = ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_right[m.trainIdx]) + ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_left[m.queryIdx]);
+						mc.maxDist = std::max(mc.maxDist, d);
+					}
+					mc.sig = sig;
+					mc.n = map_point.numDetections_;
+				}
+				if (!config.scaleDescriptors_ && max_dist_bef > 200 && mc.maxDist > 200)
+				{
+					std::cout << termcolor::red << " dist is impossible\n" << termcolor::reset;
+					assert(0);
+				}
+				if (mc.maxDist <= 200)
+					map_point.descriptor = mc.desc;
+
+				if (config.scaleDescriptors_)
+				{
+					if (sig.empty())
+						resetScaleDesc(map_point);
+					else
+					{
+						if (!same || mc.bins != bins)
+						{
+							mc.modeBin = buildScaleDesc(c, sig, bins, mc.scaleDesc, mc.modeN);
+							mc.bins = bins;
 						}
-						// distances_after.push_back(ORBDescriptor::distance(map_point.descriptor , *desc));
-						// ii++;
-						// if(ii%2 ==0 ){
-						// 	assert(distances_after[ii-1]+distances_after[ii-2] <=200);
-						// }
-						
+						if (map_point.scaleDesc != mc.scaleDesc)
+							map_point.scaleDesc = mc.scaleDesc;
+						if (config.predictScaleNoMargin_)
+							map_point.mfScaleRefDistance = modeLevel0(bins, lvl0, mc.modeBin) / mc.modeN;
 					}
-					if (!config.scaleDescriptors_ && max_dist_bef>200 && max_dist >200){
-						std::cout << termcolor::red <<  " dist is impossible\n"  << termcolor::reset; 
-						assert(0);
-					}
-
-					if (max_dist <=200){
-						map_point.descriptor = newDesc;
-					}
-					if (config.scaleDescriptors_)
-						rebuildScaleDesc(c, map_point);
-					map_point.normalVector.normalize();
-
-
-
-				}else{
-					map_point.normalVector =  (map_point.position-map_point.birthPose->pose.translation()).normalized();
-					
-					map_point.descriptor = map_point.birthPose->descriptors_left[map_point.birthPose->matches_left_to_right[map_point.birthMatch].queryIdx];
+				}
+				map_point.normalVector.normalize();
+			}
+			else
+			{
+				map_point.normalVector = (map_point.position - map_point.birthPose->pose.translation()).normalized();
+				// most landmarks are undetected birth candidates; rewriting their constant birth descriptors is all cache misses
+				if (!map_point.hasBirthDesc_)
+				{
+					auto &bp = *map_point.birthPose;
+					map_point.descriptor = bp.descriptors_left[bp.matches_left_to_right[map_point.birthMatch].queryIdx];
 					if (config.scaleDescriptors_)
 						resetScaleDesc(map_point);
-
+					map_point.hasBirthDesc_ = true;
 				}
-
 			}
-
-		return;
+		}
 	}
 
 	/** landmarks that can enter any FoV, in index order (stops where the scan used to break) */
@@ -5795,8 +5869,7 @@ void print_map(const MapType & m)
 							p += visSlotLogOdds(c.poses_[k], lmFovIdx, octave[nz]);
 						else if (multiOctave())
 						{
-							double pd = slotPD(c.poses_[k].fov_pd[lmFovIdx], octave[nz] - predictedScale);
-							p += std::log(pd / (1 - pd));
+							p += logOddsSlotPD(c.poses_[k].fov_pd[lmFovIdx], octave[nz] - predictedScale);
 						}
 						else if (config.pdAngleTau_ > 0)
 						{
@@ -5996,8 +6069,8 @@ void print_map(const MapType & m)
 	{
 
 		for( OrbslamMapPoint &lm:c.landmarks_){
-			
-			if ( lm.numDetections_ == 0 || lmGated(c, lm)){
+
+			if ((lm.numDetections_ == 0 && !idleBirth(c, lm)) || lmGated(c, lm)){
 
 
 				Eigen::Vector3d point_world_frame;
@@ -6134,7 +6207,6 @@ void print_map(const MapType & m)
 		{
 			c.DA_bimap_[p] = empty_bimap;
 		}
-		c.prevDA_bimap_ = c.DA_bimap_;
 
 		c.DAProbs_.resize(c.numPoses_);
 		c.reverseDAProbs_.resize(c.numPoses_);

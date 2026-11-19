@@ -133,7 +133,7 @@ struct VectorGLMBComponent6D {
 	gtsam::StereoCamera camera;
 
 
-	BimapType DA_bimap_, prevDA_bimap_; /**< Bimap containing data association hypothesis at time k  */
+	BimapType DA_bimap_; /**< Bimap containing data association hypothesis at time k  */
 
 	std::vector<std::vector<AssociationProbabilities> > DAProbs_; /**< DAProbs_ [k][nz] are is the association probabilities of measurement
 	 nz at time k, used for switching using gibbs sampling*/
