@@ -2602,9 +2602,9 @@ void print_map(const MapType & m)
 			maxpose_prev_ = maxpose_;
 			maxpose_ = 2 + components_[0].poses_.size() * i / (numSteps * 0.95);
 
-			if (best_DA_max_detection_time_ + 5 < maxpose_)
+			if (best_DA_max_detection_time_ + config.keypose_skip < maxpose_)
 			{
-				maxpose_ = best_DA_max_detection_time_ +5;// config.numPosesToOptimize_/2;
+				maxpose_ = best_DA_max_detection_time_ + config.keypose_skip;
 			}
 			if (maxpose_ > components_[0].poses_.size())
 				maxpose_ = components_[0].poses_.size();
