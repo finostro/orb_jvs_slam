@@ -1706,9 +1706,14 @@ void print_map(const MapType & m)
 						c.poses_[k].referenceKeypose = (k / config.keypose_skip) * config.keypose_skip;
 						c.poses_[k].transformFromReferenceKeypose = c.poses_[c.poses_[k].referenceKeypose].pose.transformPoseTo(c.poses_[k].pose);
 
-						for (auto assoc = c.DA_bimap_[k].left.begin(), assoc_end = c.DA_bimap_[k].left.end(); assoc != assoc_end;
-						++assoc){
-							auto &lm = c.landmarks_[ assoc->second - c.landmarks_[0].id ];
+						// iterate a copy: dropping a landmark's last other detection erases all its entries in that frame, which can be this frame (a twin at another octave)
+						std::vector<std::pair<int, int>> assocs;
+						for (auto &a : c.DA_bimap_[k].left)
+							assocs.push_back({a.first, a.second});
+						for (auto [nz, lmId] : assocs){
+							if (c.DA_bimap_[k].left.find(nz) == c.DA_bimap_[k].left.end())
+								continue;
+							auto &lm = c.landmarks_[ lmId - c.landmarks_[0].id ];
 							lm.numDetections_--;
 							lm.eraseDetection(k);
 							if (lm.numDetections_ == 1){
