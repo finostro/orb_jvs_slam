@@ -386,6 +386,7 @@ void print_map(const MapType & m)
 			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
 			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
 			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
+			int daExtraKeyposes_ = 0; /**< sampleDA, merges and splits also change the associations of this many keyposes before minpose_ */
 			std::vector<double> pdOctaveRatio_; /**< 7 values: if set, a landmark is detected independently at each octave predicted+D, D=-3..3, with PD times value D+3; the per-octave scale penalty is dropped (scaleLogWeight becomes a constant bonus) */
 			double pdAngleTau_ = 0; /**< >0: PD = pdAngleA exp(-theta/pdAngleTau) + pdAngleB, theta in degrees between the viewing ray and the landmark normal; PD is then unused */
 			double pdAngleA_ = 0;
@@ -1330,6 +1331,7 @@ void print_map(const MapType & m)
 		double startingStamp;
 		double temp_;
 		int minpose_ = 0; /**< sample data association from this pose  onwards*/
+		int daMinpose_ = 0; /**< minpose_ moved back by daExtraKeyposes keyposes: first pose whose associations sampleDA, merges and splits change */
 		int maxpose_ = 2; /**< optimize only up to this pose */
 		int maxpose_prev_ = 2;
 		int iteration_ = 0;
@@ -2291,6 +2293,8 @@ void print_map(const MapType & m)
 		config.numPosesToOptimize_ = node["numPosesToOptimize"].as<int>();
 		config.doCrossover = node["doCrossover"].as<bool>();
 		config.keypose_skip = node["keypose_skip"].as<int>();
+		if (node["daExtraKeyposes"])
+			config.daExtraKeyposes_ = node["daExtraKeyposes"].as<int>();
 		config.finalStateFile_ = node["finalStateFile"].as<std::string>();
 
 
@@ -2624,6 +2628,10 @@ void print_map(const MapType & m)
 									std::min(maxpose_ - 2 * config.numPosesToOptimize_,
 											 best_DA_max_detection_time_ - config.numPosesToOptimize_));
 			}
+			// poses before minpose_ are keyposes only at multiples of keypose_skip
+			daMinpose_ = minpose_;
+			if (config.daExtraKeyposes_ > 0 && minpose_ > 0)
+				daMinpose_ = std::max(0, (minpose_ - 1) / config.keypose_skip * config.keypose_skip - (config.daExtraKeyposes_ - 1) * config.keypose_skip);
 			for (auto &c : components_)
 			{
 				c.maxpose_ = maxpose_;
@@ -3132,7 +3140,7 @@ void print_map(const MapType & m)
 			updateFoV(c);
 
 			if (!c.reverted_)
-				updateDAProbs(c, minpose_, maxpose_);
+				updateDAProbs(c, daMinpose_, maxpose_);
 
 			if (maxDetectionTime(c) + 1 < maxpose_)
 			{
@@ -3216,7 +3224,7 @@ void print_map(const MapType & m)
 						d.opt = lmTerms(c, c.landmarks_[d.src - c.landmarks_[0].id]);
 						d.opt += lmTerms(c, c.landmarks_[d.dst - c.landmarks_[0].id]);
 					}
-					updateDAProbs(c, minpose_, maxpose_);
+					updateDAProbs(c, daMinpose_, maxpose_);
 
 				}
 
@@ -4137,7 +4145,7 @@ void print_map(const MapType & m)
 		threadnum = omp_get_thread_num();
 #endif
 		const int lmId0 = c.landmarks_[0].id;
-		boost::uniform_int<> random_k(minpose_, maxpose_ - 1);
+		boost::uniform_int<> random_k(daMinpose_, maxpose_ - 1);
 		for (int tries = 0; tries < 20; tries++)
 		{
 			int k = random_k(rfs::randomGenerators_[threadnum]);
@@ -4178,7 +4186,7 @@ void print_map(const MapType & m)
 		threadnum = omp_get_thread_num();
 #endif
 		const int lmId0 = c.landmarks_[0].id;
-		boost::uniform_int<> random_k(minpose_, maxpose_ - 1);
+		boost::uniform_int<> random_k(daMinpose_, maxpose_ - 1);
 		boost::uniform_real<> uni(0, 1);
 		std::vector<std::pair<int, int>> twins, moves; // twins: measurement pairs (nz, nz)
 		for (int tries = 0; tries < 20; tries++)
@@ -4500,7 +4508,7 @@ void print_map(const MapType & m)
 
 	inline bool VectorGLMBSLAM6D::isCandidate(VectorGLMBComponent6D &c, int k, int nz, int lmId)
 	{
-		if (k < minpose_ || k >= maxpose_ || nz >= c.DAProbs_[k].size())
+		if (k < daMinpose_ || k >= maxpose_ || nz >= c.DAProbs_[k].size())
 			return false;
 		auto &i = c.DAProbs_[k][nz].i;
 		return std::find(i.begin(), i.end(), lmId) != i.end();
@@ -4511,7 +4519,7 @@ void print_map(const MapType & m)
 		auto inFoV = [&](int k)
 		{
 			auto &fov = c.poses_[k].fov_;
-			return k >= minpose_ && k < maxpose_ && std::find(fov.begin(), fov.end(), dst.id) != fov.end();
+			return k >= daMinpose_ && k < maxpose_ && std::find(fov.begin(), fov.end(), dst.id) != fov.end();
 		};
 		auto clashes = [&](int k, int nz)
 		{
@@ -4843,13 +4851,15 @@ void print_map(const MapType & m)
 		std::vector<double> P;
 		AssociationProbabilities probs;
 		MeasurementAssociationFlags measAssoc;
-		measAssoc.build(c, minpose_, maxpose_);
-		for (unsigned int k = minpose_; k < maxpose_; k++){
+		measAssoc.build(c, daMinpose_, maxpose_);
+		for (unsigned int k = daMinpose_; k < maxpose_; k++){
 			// break;
 			// std::cout  << "testk " << k  << " maxpose " << maxpose_ << "\n";
 			if(k>=maxpose_){
 				break;
 			}
+			if (!c.poses_[k].isKeypose)
+				continue;
 			// std::cout  << "testk " << k << "\n";
 			for(int lmFovIdx =0; lmFovIdx <c.poses_.at(k).fov_.size();lmFovIdx++){
 				int lmidx = c.poses_.at(k).fov_.at(lmFovIdx);
@@ -5058,8 +5068,8 @@ void print_map(const MapType & m)
 		std::vector<int> &lmAssocStamp = landmarkMarks(c.landmarks_.size() * numSlots, maxpose_, stampBase);
 		const int lmId0 = c.landmarks_[0].id;
 		MeasurementAssociationFlags measAssoc;
-		measAssoc.build(c, minpose_, maxpose_);
-		for (int k = minpose_; k < maxpose_; k++)
+		measAssoc.build(c, daMinpose_, maxpose_);
+		for (int k = daMinpose_; k < maxpose_; k++)
 		{
 			for (auto &assoc : c.DA_bimap_[k].left)
 				lmAssocStamp[slot(assoc.second - lmId0, k, assoc.first)] = stampBase + k + 1;
@@ -5667,7 +5677,7 @@ void print_map(const MapType & m)
 			fc.rowsSeen++;
 			Eigen::Matrix3d R = pose.pose.rotation().matrix();
 			Eigen::Vector3d t = pose.pose.translation();
-			if (config.fovFreezeOld_ && k < minpose_ && row.valid)
+			if (config.fovFreezeOld_ && k < daMinpose_ && row.valid)
 			{
 				// stale geometry; candidates and associations are still applied below
 				row.frozen = true;
@@ -5784,6 +5794,13 @@ void print_map(const MapType & m)
 
 		for (int k = minpose; k < maxpose; k++)
 		{
+			// pre-window non-keyposes carry no associations (daExtraKeyposes)
+			if (!c.poses_[k].isKeypose)
+			{
+				std::vector<AssociationProbabilities>().swap(c.reverseDAProbs_[k]);
+				std::vector<AssociationProbabilities>().swap(c.DAProbs_[k]);
+				continue;
+			}
 
 			for (auto &probs : c.reverseDAProbs_[k])
 			{
