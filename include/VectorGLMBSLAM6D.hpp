@@ -279,6 +279,8 @@ void print_map(const MapType & m)
 			gtsam::noiseModel::Diagonal::shared_ptr odom_noise; /** covariance of odometry*/
 			
 			gtsam::noiseModel::Robust::shared_ptr stereo_noise; /** covariance of stereo measurements*/
+			double stereoSigmaOctaveScale_ = 1; /**< stereo sigma at octave o is the stereoInfo sigma times this^o */
+			std::vector<gtsam::noiseModel::Robust::shared_ptr> stereoNoiseOct_; /**< stereo noise per octave */
 
 
 			std::string finalStateFile_;
@@ -687,8 +689,9 @@ void print_map(const MapType & m)
 		{
 			Eigen::Matrix3d info = Eigen::Matrix3d::Zero();
 			minDepth = std::numeric_limits<double>::infinity();
-			for (int k : lm.is_detected)
+			for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
 			{
+				int k = *kIt;
 				gtsam::Matrix36 Hpose;
 				gtsam::Matrix3 J;
 				try
@@ -699,7 +702,8 @@ void print_map(const MapType & m)
 				{
 					continue;
 				}
-				info += J.transpose() * config.stereoInfo_ * J;
+				for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
+					info += stereoInfoScale(measOctave(c.poses_[k], r.first->second)) * (J.transpose() * config.stereoInfo_ * J);
 				minDepth = std::min(minDepth, c.poses_[k].pose.transformTo(lm.position).z());
 			}
 			return info;
@@ -793,6 +797,10 @@ void print_map(const MapType & m)
 		{
 			return pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
 		}
+		/** stereoSigmaOctaveScale: stereo noise of a measurement, its information scale and its log-det change relative to octave 0 */
+		const gtsam::noiseModel::Robust::shared_ptr &stereoNoise(const OrbslamPose &pose, int nz) const { return config.stereoNoiseOct_[measOctave(pose, nz)]; }
+		double stereoInfoScale(int octave) const { return std::pow(config.stereoSigmaOctaveScale_, -2 * octave); }
+		double stereoOctaveLogDet(int octave) const { return -6 * octave * std::log(config.stereoSigmaOctaveScale_); }
 		int geomScale(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
 		{
 			double dist = (lm.position - pose.pose.translation()).norm();
@@ -2323,6 +2331,11 @@ void print_map(const MapType & m)
 			exit(1);
 		}
 		config.stereo_noise = gtsam::noiseModel::Robust::Create(  gtsam::noiseModel::mEstimator::Huber::Create(4), gtsam::noiseModel::Isotropic::Sigma(3, 1/sqrt(config.stereoInfo_(0,0)) ));
+		if (node["stereoSigmaOctaveScale"])
+			config.stereoSigmaOctaveScale_ = node["stereoSigmaOctaveScale"].as<double>();
+		for (int o = 0; o < node["ORBextractor.nLevels"].as<int>(); o++)
+			config.stereoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(4),
+				gtsam::noiseModel::Isotropic::Sigma(3, std::pow(config.stereoSigmaOctaveScale_, o) / sqrt(config.stereoInfo_(0, 0)))));
 
 		
 
@@ -3506,7 +3519,7 @@ void print_map(const MapType & m)
 				else
 				{
 					info_logw +=
-						-0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant() ));
+						-0.5 * (3 * std::log(2 * M_PI) - (std::log(config.stereoInfo_.determinant()) + stereoOctaveLogDet(measOctave(c.poses_[k], nz))));
 					
 
 
@@ -3646,9 +3659,10 @@ void print_map(const MapType & m)
 					for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
 					{
 						int nz = r.first->second;
-						StereoMeasurementEdge f(c.poses_[k].stereo_points[nz], config.stereo_noise, k, lm.id, config.cam_params);
+						auto &noise = stereoNoise(c.poses_[k], nz);
+						StereoMeasurementEdge f(c.poses_[k].stereo_points[nz], noise, k, lm.id, config.cam_params);
 						gtsam::Vector e = f.evaluateError(c.poses_[k].pose, lm.position, nullptr, nullptr);
-						chi_logw -= config.stereo_noise->loss(config.stereo_noise->squaredMahalanobisDistance(e));
+						chi_logw -= noise->loss(noise->squaredMahalanobisDistance(e));
 					}
 				}
 				double minDepth;
@@ -3738,7 +3752,7 @@ void print_map(const MapType & m)
 
 						
 						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], config.stereo_noise, k, iter->second , config.cam_params);
+							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 
 						//measurement not found , it should not have an index
@@ -3761,7 +3775,7 @@ void print_map(const MapType & m)
 						c.poses_[k].Z_[iter->first] = std::dynamic_pointer_cast<StereoMeasurementEdge>(c.isam->getFactorsUnsafe()[found_index] );
 					}else{
 						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], config.stereo_noise, k, iter->second , config.cam_params);
+							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 
 					}
@@ -4352,6 +4366,7 @@ void print_map(const MapType & m)
 				for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
 				{
 					StereoMeasurementEdge e(c.poses_[*kIt].stereo_points[r.first->second], config.stereo_noise, *kIt, lm.id, config.cam_params);
+					const double si = stereoInfoScale(measOctave(c.poses_[*kIt], r.first->second));
 					gtsam::Matrix J;
 					gtsam::Vector res;
 					try
@@ -4362,7 +4377,7 @@ void print_map(const MapType & m)
 					{
 						continue;
 					}
-					double w = config.stereo_noise->robust()->weight(std::sqrt(res.dot(config.stereoInfo_ * res)));
+					double w = config.stereo_noise->robust()->weight(std::sqrt(si * res.dot(config.stereoInfo_ * res))) * si;
 					H += w * J.transpose() * config.stereoInfo_ * J;
 					g += w * J.transpose() * config.stereoInfo_ * res;
 				}
@@ -4387,11 +4402,12 @@ void print_map(const MapType & m)
 				int o = measOctave(pose, nz);
 				int scalediff = std::abs(s - o);
 				t.n++;
-				t.info += info;
+				t.info += info + 0.5 * stereoOctaveLogDet(o);
 				t.scale += multiOctave() ? config.scaleLogWeight_ : config.scaleLogWeight_ * (1 - scalediff);
 				t.desc += descLogLik(pose, nz, lm, scalediff, false);
-				StereoMeasurementEdge e(pose.stereo_points[nz], config.stereo_noise, k, lm.id, config.cam_params);
-				t.chi -= config.stereo_noise->loss(config.stereo_noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
+				auto &noise = config.stereoNoiseOct_[o];
+				StereoMeasurementEdge e(pose.stereo_points[nz], noise, k, lm.id, config.cam_params);
+				t.chi -= noise->loss(noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
 				if (multiOctave())
 				{
 					detected |= 1 << o;
@@ -5885,9 +5901,9 @@ void print_map(const MapType & m)
 							p += logPDOdds;
 						
 						{ 
-							 p += -0.5 * (error_scalar*error_scalar* config.stereoInfo_(0,0)); //chi2, this assumes information is a*Identity(3,3)
+							 p += -0.5 * (error_scalar*error_scalar* config.stereoInfo_(0,0) * stereoInfoScale(octave[nz])); //chi2, this assumes information is a*Identity(3,3)
 							assert(!isnan(p));
-							p += logGaussNorm;
+							p += logGaussNorm + 0.5 * stereoOctaveLogDet(octave[nz]);
 							assert(!isnan(p));
 
 
