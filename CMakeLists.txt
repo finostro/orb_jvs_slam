@@ -116,7 +116,18 @@ target_link_libraries(vglmbslam6d
     ${JEMALLOC_LIBRARY}  # replaces malloc/new process-wide; faster and less memory than glibc malloc or tbbmalloc here
 )
 
-install(TARGETS rfsslam vglmbslam6d
+add_executable(merge_test src/merge_test_euroc.cpp)
+target_link_libraries(merge_test
+  PRIVATE
+    rfsslam
+    rclcpp::rclcpp
+    ${visualization_msgs_TARGETS}
+    ${geometry_msgs_TARGETS}
+    Boost::program_options
+    ${JEMALLOC_LIBRARY}
+)
+
+install(TARGETS rfsslam vglmbslam6d merge_test
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}

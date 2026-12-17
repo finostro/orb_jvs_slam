@@ -280,6 +280,7 @@ void print_map(const MapType & m)
 			
 			gtsam::noiseModel::Robust::shared_ptr stereo_noise; /** covariance of stereo measurements*/
 			double stereoSigmaOctaveScale_ = 1; /**< stereo sigma at octave o is the stereoInfo sigma times this^o */
+			double stereoHuberK_ = 4; /**< Huber threshold of stereo factors in sigmas; <= 0 disables the robust kernel */
 			std::vector<gtsam::noiseModel::Robust::shared_ptr> stereoNoiseOct_; /**< stereo noise per octave */
 
 
@@ -386,6 +387,12 @@ void print_map(const MapType & m)
 			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
 			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
 			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
+			bool mergeLog_ = false; /**< write merge_log.csv */
+			/** mergeMH: after the Gibbs sweeps, up to mergeMHTries landmark pairs within mergeMHRadius and mergeMHMaxBits descriptor bits
+			 * are merged ungated and accepted with probability min(1, exp(change of their weight terms)) */
+			int mergeMHTries_ = 0;
+			double mergeMHRadius_ = 0.1;
+			int mergeMHMaxBits_ = 60;
 			int daExtraKeyposes_ = 0; /**< sampleDA, merges and splits also change the associations of this many keyposes before minpose_ */
 			std::vector<double> pdOctaveRatio_; /**< 7 values: if set, a landmark is detected independently at each octave predicted+D, D=-3..3, with PD times value D+3; the per-octave scale penalty is dropped (scaleLogWeight becomes a constant bonus) */
 			double pdAngleTau_ = 0; /**< >0: PD = pdAngleA exp(-theta/pdAngleTau) + pdAngleB, theta in degrees between the viewing ray and the landmark normal; PD is then unused */
@@ -1155,6 +1162,11 @@ void print_map(const MapType & m)
 		 */
 		double mergeLM(VectorGLMBComponent6D &c);
 		double splitLM(VectorGLMBComponent6D &c);
+		/** see Config::mergeMHTries_ */
+		void mergeMH(VectorGLMBComponent6D &c);
+		bool tryMergeMH(VectorGLMBComponent6D &c, OrbslamMapPoint *src, OrbslamMapPoint *dst);
+		/** IRLS refit of lm.position with poses fixed */
+		void refitPosition(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
 
 		/** merge two landmarks holding a twin pair: measurements of one keypose at different octaves within 3 px whose descriptors are within mergeTwinMaxBits */
 		double mergeTwins(VectorGLMBComponent6D &c);
@@ -1179,6 +1191,14 @@ void print_map(const MapType & m)
 			LmTerms pre, post, opt; /**< post: right after the move; opt: after the re-optimization */
 		};
 		std::vector<std::vector<TwinDiag>> twinDiag_; /**< per component, this iteration */
+		/** merge_log.csv: per component and iteration, the mergeLM proposal and the weight change it came with */
+		struct MergeDiag
+		{
+			double parentWeight = std::numeric_limits<double>::quiet_NaN(); /**< weight of the hypothesis resampled into the component */
+			int del = -1, add = -1, delDet = 0, addDet = 0, nMoves = 0, nClash = 0, nNotCand = 0;
+			int status = -1; /**< -1 no proposal, 0 rejected by moveDetections, 1 applied, 2 del had no detections */
+		};
+		std::vector<MergeDiag> mergeDiag_;
 
 		/** scaleDescriptors: per-bin descriptors and refD of lm from its current associations */
 		void rebuildScaleDesc(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
@@ -1336,6 +1356,7 @@ void print_map(const MapType & m)
 		int maxpose_prev_ = 2;
 		int iteration_ = 0;
 		long mergeCount_ = 0, splitCount_ = 0, mergeTwinCount_ = 0; /**< applied mergeLM / splitLM / mergeTwins moves, all components */
+		long mergeMHTried_ = 0, mergeMHAccepted_ = 0;
 		int iterationBest_ = 0;
 		int lastGraphWriteIteration_ = -1000000; /**< iteration of the last video/beststate_* write */
 		double insertionP_ = 0.5;
@@ -1701,6 +1722,8 @@ void print_map(const MapType & m)
 			}else{
 				changeDA(c, da1->first);
 			}
+			if (config.mergeLog_)
+				mergeDiag_[i].parentWeight = da1->second.weight;
 			if (syncIsam)
 				syncIsamOnResample(c, heldBefore);
 			
@@ -2221,6 +2244,14 @@ void print_map(const MapType & m)
 			config.mergeLM_ = node["mergeLM"].as<bool>();
 		if (node["splitLM"])
 			config.splitLM_ = node["splitLM"].as<bool>();
+		if (node["mergeLog"])
+			config.mergeLog_ = node["mergeLog"].as<bool>();
+		if (node["mergeMHTries"])
+			config.mergeMHTries_ = node["mergeMHTries"].as<int>();
+		if (node["mergeMHRadius"])
+			config.mergeMHRadius_ = node["mergeMHRadius"].as<double>();
+		if (node["mergeMHMaxBits"])
+			config.mergeMHMaxBits_ = node["mergeMHMaxBits"].as<int>();
 		if (node["pdOctaveRatio"])
 		{
 			config.pdOctaveRatio_ = node["pdOctaveRatio"].as<std::vector<double>>();
@@ -2334,11 +2365,18 @@ void print_map(const MapType & m)
 			std::cerr << "could not load stereo info matrix \n";
 			exit(1);
 		}
-		config.stereo_noise = gtsam::noiseModel::Robust::Create(  gtsam::noiseModel::mEstimator::Huber::Create(4), gtsam::noiseModel::Isotropic::Sigma(3, 1/sqrt(config.stereoInfo_(0,0)) ));
+		if (node["stereoHuberK"])
+			config.stereoHuberK_ = node["stereoHuberK"].as<double>();
+		auto stereoKernel = [&]() -> gtsam::noiseModel::mEstimator::Base::shared_ptr {
+			if (config.stereoHuberK_ > 0)
+				return gtsam::noiseModel::mEstimator::Huber::Create(config.stereoHuberK_);
+			return gtsam::noiseModel::mEstimator::Null::Create();
+		};
+		config.stereo_noise = gtsam::noiseModel::Robust::Create(stereoKernel(), gtsam::noiseModel::Isotropic::Sigma(3, 1/sqrt(config.stereoInfo_(0,0)) ));
 		if (node["stereoSigmaOctaveScale"])
 			config.stereoSigmaOctaveScale_ = node["stereoSigmaOctaveScale"].as<double>();
 		for (int o = 0; o < node["ORBextractor.nLevels"].as<int>(); o++)
-			config.stereoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(gtsam::noiseModel::mEstimator::Huber::Create(4),
+			config.stereoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(stereoKernel(),
 				gtsam::noiseModel::Isotropic::Sigma(3, std::pow(config.stereoSigmaOctaveScale_, o) / sqrt(config.stereoInfo_(0, 0)))));
 
 		
@@ -2646,9 +2684,9 @@ void print_map(const MapType & m)
 				std::ofstream(config.resultFolder + "/resample_stats.txt")
 					<< "iteration " << iteration_ << " held " << resampleHeld_ << " cached " << resampleCached_
 					<< " rebuilt " << resampleRebuilt_ << " stale " << resampleStale_ << " cacheSize " << isamCache_.size() << "\n";
-			if (config.mergeLM_ || config.splitLM_ || !config.mergeTwinMaxBits_.empty())
+			if (config.mergeLM_ || config.splitLM_ || !config.mergeTwinMaxBits_.empty() || config.mergeMHTries_ > 0)
 				std::ofstream(config.resultFolder + "/merge_split.csv", std::ios::app)
-					<< iteration_ << "," << mergeCount_ << "," << splitCount_ << "," << mergeTwinCount_ << "\n";
+					<< iteration_ << "," << mergeCount_ << "," << splitCount_ << "," << mergeTwinCount_ << "," << mergeMHTried_ << "," << mergeMHAccepted_ << "\n";
 			if (config.maxRelDepthSigma_ > 0)
 				std::ofstream(config.resultFolder + "/gate_stats.csv", std::ios::app)
 					<< iteration_ << "," << lmDemoted_ << "," << lmGatedLast_ << "\n";
@@ -3088,6 +3126,13 @@ void print_map(const MapType & m)
 	{
 
 		std::cout << "visited  " << visited_.size() << "\n";
+		double bestVisited = -std::numeric_limits<double>::infinity();
+		if (config.mergeLog_)
+		{
+			mergeDiag_.assign(components_.size(), MergeDiag());
+			for (auto &v : visited_)
+				bestVisited = std::max(bestVisited, v.second.weight);
+		}
 		// if (iteration_ % 15 == 0)
 		if (visited_.size() > 0)
 		{
@@ -3244,8 +3289,10 @@ void print_map(const MapType & m)
 
 
 				}
+				if (config.mergeMHTries_ > 0)
+					mergeMH(c);
 
-				
+
 				// if (iteration_ % config.birthDeathNumIter_ == 0)
 				// {
 				// 	switch ((iteration_ / config.birthDeathNumIter_) % 3)
@@ -3302,6 +3349,19 @@ void print_map(const MapType & m)
 			updateFoV(c);
 
 			calculateWeight(c);
+			if (config.mergeLog_)
+#pragma omp critical(mergelog)
+			{
+				auto &d = mergeDiag_[i];
+				std::ofstream f(config.resultFolder + "/merge_log.csv", std::ios::app);
+				f << std::setprecision(12) << iteration_ << "," << i << "," << temp_ << "," << bestVisited << "," << d.parentWeight << "," << c.logweight_ << "," << d.status << "," << d.del << "," << d.add << ","
+				  << d.delDet << "," << d.addDet << "," << d.nMoves << "," << d.nClash << "," << d.nNotCand;
+				if (d.del >= 0)
+					f << "," << c.landmarks_[d.del - c.landmarks_[0].id].numDetections_ << "," << c.landmarks_[d.add - c.landmarks_[0].id].numDetections_;
+				else
+					f << ",,";
+				f << "\n";
+			}
 			if (!twinDiag_[i].empty())
 #pragma omp critical(twindiag)
 			{
@@ -3689,6 +3749,8 @@ void print_map(const MapType & m)
 			<< " descriptor_logw: " <<     descriptor_logw 
 			<< " scale_logw: " <<     scale_logw << "\n"      <<termcolor::reset <<"\n";
 		assert(!isnan(logw));
+		c.weightTerms_ = {{"pd", pd_logw}, {"kappa", kappa_logw}, {"info", info_logw}, {"descriptor", descriptor_logw}, {"scale", scale_logw},
+						  {"exist", lm_exist_w}, {"chi", chi_logw}, {"det", det_logw}};
 		c.prevLogWeight_ = c.logweight_;
 		c.logweight_ = logw;
 	}
@@ -4123,13 +4185,31 @@ void print_map(const MapType & m)
 		auto *add = &c.landmarks_[pair.second - c.landmarks_[0].id];
 		if (add->numDetections_ < del->numDetections_)
 			std::swap(del, add);
+		MergeDiag *diag = config.mergeLog_ ? &mergeDiag_[&c - components_.data()] : nullptr;
+		if (diag)
+			diag->del = del->id, diag->add = add->id, diag->delDet = del->numDetections_, diag->addDet = add->numDetections_, diag->status = 2;
 		if (del->numDetections_ == 0)
 			return 0;
 		std::vector<std::pair<int, int>> moves;
 		for (auto kIt = del->is_detected.begin(); kIt != del->is_detected.end(); kIt = del->is_detected.upper_bound(*kIt))
 			for (auto r = c.DA_bimap_[*kIt].right.equal_range(del->id); r.first != r.second; ++r.first)
 				moves.push_back({*kIt, r.first->second});
-		if (moveDetections(c, *del, *add, moves))
+		if (diag)
+		{
+			diag->nMoves = moves.size();
+			for (auto [k, nz] : moves)
+			{
+				bool clash = false;
+				for (auto r = c.DA_bimap_[k].right.equal_range(add->id); r.first != r.second; ++r.first)
+					clash = clash || !multiOctave() || measOctave(c.poses_[k], r.first->second) == measOctave(c.poses_[k], nz);
+				diag->nClash += clash;
+				diag->nNotCand += !clash && !isCandidate(c, k, nz, add->id);
+			}
+		}
+		bool merged = moveDetections(c, *del, *add, moves);
+		if (diag)
+			diag->status = merged;
+		if (merged)
 		{
 #pragma omp atomic
 			mergeCount_++;
@@ -4177,6 +4257,127 @@ void print_map(const MapType & m)
 		}
 		checkNumDet(c);
 		return 0;
+	}
+
+	inline void VectorGLMBSLAM6D::mergeMH(VectorGLMBComponent6D &c)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const double r = config.mergeMHRadius_;
+		auto cell = [&](const gtsam::Point3 &p) { return Eigen::Vector3i((p / r).array().floor().cast<int>()); };
+		auto key = [](const Eigen::Vector3i &v) { return (int64_t(v.x() & 0x1fffff) << 42) | (int64_t(v.y() & 0x1fffff) << 21) | int64_t(v.z() & 0x1fffff); };
+		std::unordered_map<int64_t, std::vector<int>> grid;
+		for (int i = 0; i < c.landmarks_.size(); i++)
+			if (c.landmarks_[i].numDetections_ > 0)
+				grid[key(cell(c.landmarks_[i].position))].push_back(i);
+		std::vector<std::pair<int, int>> pairs;
+		for (int i = 0; i < c.landmarks_.size(); i++)
+		{
+			auto &a = c.landmarks_[i];
+			if (a.numDetections_ == 0)
+				continue;
+			Eigen::Vector3i ci = cell(a.position);
+			for (int dx = -1; dx <= 1; dx++)
+				for (int dy = -1; dy <= 1; dy++)
+					for (int dz = -1; dz <= 1; dz++)
+					{
+						auto g = grid.find(key(ci + Eigen::Vector3i(dx, dy, dz)));
+						if (g == grid.end())
+							continue;
+						for (int j : g->second)
+							if (j > i && (c.landmarks_[j].position - a.position).norm() < r &&
+								ORBDescriptor::distance(a.descriptor, c.landmarks_[j].descriptor) <= config.mergeMHMaxBits_)
+								pairs.push_back({i, j});
+					}
+		}
+		std::shuffle(pairs.begin(), pairs.end(), rfs::randomGenerators_[threadnum]);
+		std::vector<char> touched(c.landmarks_.size(), 0);
+		int tries = 0;
+		for (auto [i, j] : pairs)
+		{
+			if (tries >= config.mergeMHTries_)
+				break;
+			if (touched[i] || touched[j])
+				continue;
+			auto *src = &c.landmarks_[i], *dst = &c.landmarks_[j];
+			if (dst->numDetections_ < src->numDetections_)
+				std::swap(src, dst);
+			tries++;
+			if (tryMergeMH(c, src, dst))
+				touched[i] = touched[j] = 1;
+		}
+#pragma omp atomic
+		mergeMHTried_ += tries;
+		checkNumDet(c);
+	}
+
+	inline bool VectorGLMBSLAM6D::tryMergeMH(VectorGLMBComponent6D &c, OrbslamMapPoint *src, OrbslamMapPoint *dst)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const int lmId0 = c.landmarks_[0].id;
+		std::vector<std::pair<int, int>> moves;
+		for (auto kIt = src->is_detected.begin(); kIt != src->is_detected.end(); kIt = src->is_detected.upper_bound(*kIt))
+		{
+			auto &fov = c.poses_[*kIt].fov_;
+			if (*kIt < daMinpose_ || *kIt >= maxpose_ || std::find(fov.begin(), fov.end(), dst->id) == fov.end())
+				return false;
+			for (auto r = c.DA_bimap_[*kIt].right.equal_range(src->id); r.first != r.second; ++r.first)
+				moves.push_back({*kIt, r.first->second});
+		}
+		auto total = [](const LmTerms &t) { return t.info + t.desc + t.scale + t.pd + t.miss + t.exist + t.chi + t.det; };
+		LmTerms pre = lmTerms(c, *src);
+		pre += lmTerms(c, *dst);
+
+		const auto srcDet = src->is_detected, dstDet = dst->is_detected;
+		const int srcN = src->numDetections_, dstN = dst->numDetections_;
+		const gtsam::Point3 dstPos = dst->position;
+		const auto dstScaleDesc = dst->scaleDesc;
+		const double dstRef = dst->mfScaleRefDistance;
+		const bool dstBirthDesc = dst->hasBirthDesc_;
+
+		moveDetections(c, *src, *dst, moves, true);
+		const int dropped = dstN + srcN - dst->numDetections_;
+		refitPosition(c, *dst);
+		if (config.scaleDescriptors_)
+			rebuildScaleDesc(c, *dst);
+		std::vector<std::tuple<int, int, int>> scales; // k, fov index, previous predicted scale
+		for (int k = 0; k < maxpose_; k++)
+		{
+			auto &pose = c.poses_[k];
+			auto f = std::find(pose.fov_.begin(), pose.fov_.end(), dst->id);
+			if (f == pose.fov_.end())
+				continue;
+			int fi = f - pose.fov_.begin();
+			scales.push_back({k, fi, pose.predicted_scales[fi]});
+			pose.predicted_scales[fi] = associatedScale(c, k, dst->id - lmId0);
+		}
+		const double dw = total(lmTerms(c, *dst)) - total(pre) + config.logKappa_ * dropped;
+		boost::uniform_real<> uni(0, 1);
+		if (std::log(uni(rfs::randomGenerators_[threadnum])) < dw)
+		{
+#pragma omp atomic
+			mergeMHAccepted_++;
+			return true;
+		}
+		for (auto [k, nz] : moves)
+		{
+			auto it = c.DA_bimap_[k].left.find(nz);
+			if (it == c.DA_bimap_[k].left.end())
+				c.DA_bimap_[k].insert({nz, src->id});
+			else
+				c.DA_bimap_[k].left.replace_data(it, src->id);
+		}
+		src->is_detected = srcDet, dst->is_detected = dstDet;
+		src->numDetections_ = srcN, dst->numDetections_ = dstN;
+		dst->position = dstPos, dst->scaleDesc = dstScaleDesc, dst->mfScaleRefDistance = dstRef, dst->hasBirthDesc_ = dstBirthDesc;
+		for (auto [k, fi, s] : scales)
+			c.poses_[k].predicted_scales[fi] = s;
+		return false;
 	}
 
 	inline double VectorGLMBSLAM6D::mergeTwins(VectorGLMBComponent6D &c)
@@ -4360,12 +4561,8 @@ void print_map(const MapType & m)
 		}
 	}
 
-	inline VectorGLMBSLAM6D::LmTerms VectorGLMBSLAM6D::lmTerms(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
+	inline void VectorGLMBSLAM6D::refitPosition(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
 	{
-		LmTerms t;
-		const double info = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
-		// refit the position by IRLS with poses fixed, so pre and post are compared at their own optimum
-		const gtsam::Point3 saved = lm.position;
 		for (int iter = 0; iter < 10 && lm.numDetections_ > 0; iter++)
 		{
 			Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
@@ -4393,6 +4590,15 @@ void print_map(const MapType & m)
 				break;
 			lm.position = lm.position - H.ldlt().solve(g);
 		}
+	}
+
+	inline VectorGLMBSLAM6D::LmTerms VectorGLMBSLAM6D::lmTerms(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
+	{
+		LmTerms t;
+		const double info = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
+		// refit the position with poses fixed, so pre and post are compared at their own optimum
+		const gtsam::Point3 saved = lm.position;
+		refitPosition(c, lm);
 		for (int k = 0; k < c.poses_.size(); k++)
 		{
 			auto &pose = c.poses_[k];
