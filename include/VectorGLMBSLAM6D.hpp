@@ -406,9 +406,11 @@ void print_map(const MapType & m)
 			bool isamWindowOrdering_ = false; /**< 3-group elimination ordering: landmarks (0), poses < minpose (1), active poses >= minpose (2) */
 			bool isamGroupImuWithPose_ = false; /**< with constrained ordering, place IMU velocity/bias keys in the same group as their keypose */
 			int isamNoRelinEveryN_ = 0; /**< >0: pass historical keys (< minpose_) in noRelinKeys except every N iterations */
+			int isamNoRelinMinPose_ = 0; /**< wait until minpose_ >= this before throttling relinearization (preserves early IMU/bias convergence) */
 			int daExtraEveryN_ = 1; /**< >1: apply daExtraKeyposes only every N iterations; active window otherwise */
 			bool birthDeathAfterGibbs_ = false; /**< run birth/death/merge/split after Gibbs sweeps, eliminating the mid-iteration iSAM2 solve */
 			double fastMetaTol_ = -1.0; /**< >=0: skip updateMetaStates recomputation when associations and positions moved <= tol (m) */
+			bool visitedReverseCmp_ = false; /**< compare visited_ BimapType keys from newest frame down to 0 (avoids scanning identical historical prefixes) */
 			size_t dumpDACandidates_ = 0; /**< >0: every this many iterations write the association candidates of component 0 to resultFolder/dacand.csv */
 			double scaleLogWeight_ = 20; /**< an association scores this much for a measurement at the predicted octave, and loses it per octave of difference */
 			size_t dumpDetections_ = 0; /**< >0: every this many iterations write, for the best component, which landmarks in each keypose's field of view are detected, to resultFolder/detections.csv */
@@ -1194,9 +1196,15 @@ void print_map(const MapType & m)
 				params.constrainedKeys = std::move(groups);
 			}
 
-			if (config.isamNoRelinEveryN_ > 0 && minpose_ > 0)
+			if (config.isamNoRelinMinPose_ > 0 && minpose_ < config.isamNoRelinMinPose_)
 			{
-				if (iteration_ % config.isamNoRelinEveryN_ == 0)
+				if (config.isam2_parameters.relinearizeSkip > 1)
+					params.force_relinearize = true;
+			}
+			else if (config.isamNoRelinEveryN_ > 0 && minpose_ > 0)
+			{
+				bool allowFullRelin = (iteration_ % config.isamNoRelinEveryN_ == 0) || (daMinpose_ < minpose_);
+				if (allowFullRelin)
 				{
 					if (config.isam2_parameters.relinearizeSkip > 1)
 						params.force_relinearize = true;
@@ -1478,10 +1486,38 @@ void print_map(const MapType & m)
 		std::vector<VectorGLMBComponent6D::FrameBimap> best_DA_;
 		int best_DA_max_detection_time_ = 0; /**< last association time */
 
-		std::map<
-			std::vector<VectorGLMBComponent6D::FrameBimap>,
-			EstimateWeight>
-			visited_;
+		struct VisitedCmp
+		{
+			bool reverse = false;
+			bool operator()(const std::vector<VectorGLMBComponent6D::FrameBimap> &a,
+							const std::vector<VectorGLMBComponent6D::FrameBimap> &b) const
+			{
+				if (!reverse)
+					return a < b;
+				if (a.size() != b.size())
+					return a.size() < b.size();
+				for (size_t k = a.size(); k-- > 0;)
+				{
+					const size_t sa = a[k].size(), sb = b[k].size();
+					if (sa != sb)
+						return sa < sb;
+					if (sa == 0)
+						continue;
+					auto ia = a[k].left.begin(), ea = a[k].left.end();
+					auto ib = b[k].left.begin();
+					for (; ia != ea; ++ia, ++ib)
+					{
+						if (ia->first != ib->first)
+							return ia->first < ib->first;
+						if (ia->second != ib->second)
+							return ia->second < ib->second;
+					}
+				}
+				return false;
+			}
+		};
+		using VisitedMap = std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight, VisitedCmp>;
+		VisitedMap visited_;
 		// hashes and weights of entries dropped by visitedPruneLogRatio that the maxWeightDifference
 		// rule would still keep; re-inserting one is refused as if the entry were still in visited_
 		std::unordered_map<uint64_t, double> visitedTombstones_;
@@ -1793,7 +1829,7 @@ void print_map(const MapType & m)
 
 		// do logsumexp on the components to calculate probabilities
 
-		std::map<double, std::map<rfs::VectorGLMBComponent6D::BimapType, rfs::EstimateWeight>::iterator > probs_to_iterator;
+		std::map<double, VisitedMap::iterator> probs_to_iterator;
 		std::vector<double> probs(visited_.size(), 0);
 		double maxw = -std::numeric_limits<double>::infinity();
 		for (auto entry = visited_.begin(), entry_end = visited_.end(); entry != entry_end;
@@ -2454,12 +2490,17 @@ void print_map(const MapType & m)
 			config.isamGroupImuWithPose_ = node["isamGroupImuWithPose"].as<bool>();
 		if (node["isamNoRelinEveryN"])
 			config.isamNoRelinEveryN_ = node["isamNoRelinEveryN"].as<int>();
+		if (node["isamNoRelinMinPose"])
+			config.isamNoRelinMinPose_ = node["isamNoRelinMinPose"].as<int>();
 		if (node["daExtraEveryN"])
 			config.daExtraEveryN_ = node["daExtraEveryN"].as<int>();
 		if (node["birthDeathAfterGibbs"])
 			config.birthDeathAfterGibbs_ = node["birthDeathAfterGibbs"].as<bool>();
 		if (node["fastMetaTol"])
 			config.fastMetaTol_ = node["fastMetaTol"].as<double>();
+		if (node["visitedReverseCmp"])
+			config.visitedReverseCmp_ = node["visitedReverseCmp"].as<bool>();
+		visited_ = VisitedMap(VisitedCmp{config.visitedReverseCmp_});
 		if (node["dumpDACandidates"])
 			config.dumpDACandidates_ = node["dumpDACandidates"].as<size_t>();
 		if (node["scaleLogWeight"])
@@ -3604,7 +3645,7 @@ void print_map(const MapType & m)
 			auto &to_insert = pair.second;
 			const uint64_t pairHash = pending[i].hash;
 			bool inserted;
-			std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight>::iterator it;
+			VisitedMap::iterator it;
 
 			// isamCacheSize: copy the solver only when it will enter the cache
 			auto cacheMin = [this]() {
