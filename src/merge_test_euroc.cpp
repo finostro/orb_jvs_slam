@@ -137,16 +137,53 @@ int main(int argc, char *argv[])
     lastDetection = std::max(lastDetection, k);
   }
 
+  // adaptiveKeypose: the promoted frames, in promotion order, from the run's keyframes.csv (needs kfLog)
+  std::vector<int> promoted;
+  if (vglmb.config.adaptiveKeypose_)
+  {
+    if (!std::ifstream(dir + "/keyframes.csv").good())
+    {
+      std::cerr << "adaptiveKeypose: " << dir << "/keyframes.csv is missing, rerun with kfLog: true\n";
+      return 1;
+    }
+    for (auto &r : readCsv(dir + "/keyframes.csv"))
+    {
+      int k = std::stoi(r["k"]);
+      if (k > 0 && k < maxpose)
+        promoted.push_back(k);
+    }
+  }
+  auto promoteAll = [&]() {
+    for (int k : promoted)
+      vglmb.promoteKeypose(k);
+  };
+  if (vglmb.config.adaptiveKeypose_)
+  {
+    // keyposeIndices_ for daMinpose_ below
+    vglmb.initComponents();
+    promoteAll();
+  }
+
   // window as run() had it at the dump
   vglmb.maxpose_ = maxpose;
   vglmb.minpose_ = std::max(0, std::min(maxpose - 2 * vglmb.config.numPosesToOptimize_, lastDetection - vglmb.config.numPosesToOptimize_));
   vglmb.daMinpose_ = vglmb.minpose_;
   if (vglmb.config.daExtraKeyposes_ > 0 && vglmb.minpose_ > 0)
-    vglmb.daMinpose_ = std::max(0, (vglmb.minpose_ - 1) / vglmb.config.keypose_skip * vglmb.config.keypose_skip - (vglmb.config.daExtraKeyposes_ - 1) * vglmb.config.keypose_skip);
+  {
+    if (vglmb.config.adaptiveKeypose_)
+    {
+      auto &K = vglmb.keyposeIndices_;
+      int i = std::upper_bound(K.begin(), K.end(), vglmb.minpose_ - 1) - K.begin() - 1;
+      vglmb.daMinpose_ = K[std::max(0, i - (vglmb.config.daExtraKeyposes_ - 1))];
+    }
+    else
+      vglmb.daMinpose_ = std::max(0, (vglmb.minpose_ - 1) / vglmb.config.keypose_skip * vglmb.config.keypose_skip - (vglmb.config.daExtraKeyposes_ - 1) * vglmb.config.keypose_skip);
+  }
 
   auto evaluate = [&](const rfs::VectorGLMBComponent6D::BimapType &assoc) {
     vglmb.deleteComponents();
     vglmb.initComponents();
+    promoteAll();
     auto &c = vglmb.components_[0];
     c.maxpose_ = maxpose;
     for (int k = 0; k < maxpose; k++)
@@ -157,7 +194,7 @@ int main(int argc, char *argv[])
     for (int k = 0; k < maxpose; k++)
       if (!c.poses_[k].isKeypose)
       {
-        c.poses_[k].referenceKeypose = (k / vglmb.config.keypose_skip) * vglmb.config.keypose_skip;
+        c.poses_[k].referenceKeypose = vglmb.lastKeyposeBefore(k);
         c.poses_[k].transformFromReferenceKeypose = c.poses_[c.poses_[k].referenceKeypose].pose.transformPoseTo(c.poses_[k].pose);
       }
     vglmb.changeDA(c, assoc);
