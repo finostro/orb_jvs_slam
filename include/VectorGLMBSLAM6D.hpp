@@ -47,6 +47,7 @@
 #include <unordered_map>
 #include <math.h>
 #include "GaussianGenerators.hpp"
+#include <unordered_set>
 #include "AssociationSampler.hpp"
 #include "OrbslamMapPoint.hpp"
 #include "OrbslamPose.hpp"
@@ -401,6 +402,13 @@ void print_map(const MapType & m)
 			double maxRelDepthSigma_ = 0; /**< >0: a landmark gets stereo factors in iSAM2 only once its associated measurements fix its position to this fraction of its depth; until then it rides on its birth pose and is weighted outside iSAM2 */
 			bool fullWindowAtEnd_ = true; /**< once the last pose is covered, sample data association over the whole trajectory instead of the sliding window */
 			size_t isamCacheSize_ = 0; /**< >0: keep the iSAM2 state of this many highest-weight hypotheses and hand it to components that are given one of them */
+			bool isamPersistentSharing_ = false; /**< share immutable BayesTree subtrees via ISAM2::fork() across components and isamCache_ */
+			bool isamWindowOrdering_ = false; /**< 3-group elimination ordering: landmarks (0), poses < minpose (1), active poses >= minpose (2) */
+			bool isamGroupImuWithPose_ = false; /**< with constrained ordering, place IMU velocity/bias keys in the same group as their keypose */
+			int isamNoRelinEveryN_ = 0; /**< >0: pass historical keys (< minpose_) in noRelinKeys except every N iterations */
+			int daExtraEveryN_ = 1; /**< >1: apply daExtraKeyposes only every N iterations; active window otherwise */
+			bool birthDeathAfterGibbs_ = false; /**< run birth/death/merge/split after Gibbs sweeps, eliminating the mid-iteration iSAM2 solve */
+			double fastMetaTol_ = -1.0; /**< >=0: skip updateMetaStates recomputation when associations and positions moved <= tol (m) */
 			size_t dumpDACandidates_ = 0; /**< >0: every this many iterations write the association candidates of component 0 to resultFolder/dacand.csv */
 			double scaleLogWeight_ = 20; /**< an association scores this much for a measurement at the predicted octave, and loses it per octave of difference */
 			size_t dumpDetections_ = 0; /**< >0: every this many iterations write, for the best component, which landmarks in each keypose's field of view are detected, to resultFolder/detections.csv */
@@ -605,24 +613,25 @@ void print_map(const MapType & m)
 			std::set<std::pair<int, int>> want;
 			for (size_t i = 1; i < K.size(); i++)
 				want.insert({K[i - 1], K[i]});
-			for (auto &e : c.imu_indices.left)
+			for (auto &e : c.imu_indices.read().left)
 				if (!want.count(e.first))
 					c.removed_edges.push_back(e.second);
 			for (auto &p : want)
-				if (c.imu_indices.left.find(p) == c.imu_indices.left.end())
+				if (c.imu_indices.read().left.find(p) == c.imu_indices.read().left.end())
 					c.new_edges.push_back(imuFactor(c, p.first, p.second));
+			const auto &curEst = c.current_estimate.read();
 			for (size_t i = 1; i < K.size(); i++)
 			{
 				int k = K[i], kp = K[i - 1];
-				if (!c.current_estimate.exists(velKey(k)))
+				if (!curEst.exists(velKey(k)))
 				{
 					auto pred = c.imuVelPred.find(k);
 					gtsam::Vector3 v = pred != c.imuVelPred.end() ? pred->second
 						: gtsam::Vector3((c.poses_[k].pose.translation() - c.poses_[kp].pose.translation()) / (c.poses_[k].stamp - c.poses_[kp].stamp));
 					c.new_nodes.insert(velKey(k), v);
 				}
-				if (!c.current_estimate.exists(biasKey(k)))
-					c.new_nodes.insert(biasKey(k), c.current_estimate.exists(biasKey(kp)) ? c.current_estimate.at<gtsam::imuBias::ConstantBias>(biasKey(kp)) : imuBias0_);
+				if (!curEst.exists(biasKey(k)))
+					c.new_nodes.insert(biasKey(k), curEst.exists(biasKey(kp)) ? curEst.at<gtsam::imuBias::ConstantBias>(biasKey(kp)) : imuBias0_);
 			}
 		}
 
@@ -679,8 +688,8 @@ void print_map(const MapType & m)
 						isNew |= ne == fac;
 					f << " newEdge " << isNew << " newLm " << c.new_nodes.exists(l) << " newPose " << c.new_nodes.exists(k) << " birth " << lm.birthTime_
 					  << " zSampler " << c.poses_[k].pose.transformTo(lm.position).z();
-					if (c.current_estimate.exists(k) && c.current_estimate.exists(l))
-						f << " zPrevEst " << c.current_estimate.at<gtsam::Pose3>(k).transformTo(c.current_estimate.at<gtsam::Point3>(l)).z();
+					if (c.current_estimate.read().exists(k) && c.current_estimate.read().exists(l))
+						f << " zPrevEst " << c.current_estimate.read().at<gtsam::Pose3>(k).transformTo(c.current_estimate.read().at<gtsam::Point3>(l)).z();
 					f << "\n";
 				}
 			}
@@ -972,8 +981,9 @@ void print_map(const MapType & m)
 		{
 			c.lmInGraph.resize(c.landmarks_.size(), 0);
 			const int id0 = c.landmarks_[0].id;
-			for (const auto &edge : c.landmark_edge_indices.left)
-				c.lmInGraph[edge.first[2] - id0] = 1;
+			c.landmark_edge_indices.forEach([&](int, int, int lmid, int) {
+				c.lmInGraph[lmid - id0] = 1;
+			});
 			for (auto &lm : c.landmarks_)
 			{
 				char &in = c.lmInGraph[lm.id - id0];
@@ -998,8 +1008,8 @@ void print_map(const MapType & m)
 			c.isam = std::make_shared<gtsam::ISAM2>(config.isam2_parameters);
 			c.landmark_edge_indices.clear();
 			c.removed_edges.clear();
-			c.odometry_indices.clear();
-			c.imu_indices.clear();
+			c.odometry_indices.reset(VectorGLMBComponent6D::OdometryIndexMap{});
+			c.imu_indices.reset(VectorGLMBComponent6D::ImuIndexMap{});
 			for (auto &pose : c.poses_)
 				for (auto &z : pose.Z_)
 					z.reset();
@@ -1009,11 +1019,23 @@ void print_map(const MapType & m)
 			c.new_nodes.insert(0, c.initial_pose);
 			addImuPriors(c);
 			c.isam_result = isamUpdate(c);
-			c.current_estimate = c.new_nodes;
+			c.current_estimate.reset(c.new_nodes);
 		}
 
+		/** iSAM2 and its factor-index bookkeeping for one hypothesis */
+		struct IsamState
+		{
+			double weight;
+			std::shared_ptr<gtsam::ISAM2> isam;
+			gtsam::CowPtr<gtsam::Values> estimate;
+			gtsam::CowPtr<VectorGLMBComponent6D::OdometryIndexMap> odometry_indices;
+			LandmarkEdgeIndex landmark_edge_indices;
+			gtsam::CowPtr<VectorGLMBComponent6D::ImuIndexMap> imu_indices;
+		};
+
 		/** make the iSAM2 of c match the hypothesis it was just given; heldHash is the daHash c had before */
-		void syncIsamOnResample(VectorGLMBComponent6D &c, uint64_t heldHash)
+		void syncIsamOnResample(VectorGLMBComponent6D &c, uint64_t heldHash,
+								const std::unordered_map<uint64_t, IsamState> *prevActive = nullptr)
 		{
 			uint64_t hash = daHash(c.DA_bimap_);
 			if (hash == heldHash)
@@ -1021,20 +1043,41 @@ void print_map(const MapType & m)
 				resampleHeld_++;
 				return;
 			}
-			auto cached = isamCache_.find(hash);
-			if (cached != isamCache_.end())
-			{
-				resampleCached_++;
-				c.isam = std::make_shared<gtsam::ISAM2>(*cached->second.isam);
-				c.current_estimate = cached->second.estimate;
-				c.odometry_indices = cached->second.odometry_indices;
-				c.imu_indices = cached->second.imu_indices;
-				c.landmark_edge_indices = cached->second.landmark_edge_indices;
+			auto restoreState = [&](const IsamState &st) {
+				c.isam = config.isamPersistentSharing_
+							 ? st.isam->fork()
+							 : std::make_shared<gtsam::ISAM2>(*st.isam);
+				c.current_estimate = st.estimate;
+				c.odometry_indices = st.odometry_indices;
+				c.imu_indices = st.imu_indices;
+				c.landmark_edge_indices = st.landmark_edge_indices;
 				c.removed_edges.clear();
 				// updateGraph looks the factors up again through landmark_edge_indices
 				for (auto &pose : c.poses_)
 					for (auto &z : pose.Z_)
 						z.reset();
+			};
+			auto cached = isamCache_.find(hash);
+			if (cached != isamCache_.end())
+			{
+				resampleCached_++;
+				restoreState(cached->second);
+			}
+			else if (prevActive)
+			{
+				auto sib = prevActive->find(hash);
+				if (sib != prevActive->end())
+				{
+					resampleSibling_++;
+					restoreState(sib->second);
+				}
+				else if (config.rebuildIsamOnResample_)
+				{
+					resampleRebuilt_++;
+					resetIsam(c);
+				}
+				else
+					resampleStale_++;
 			}
 			else if (config.rebuildIsamOnResample_)
 			{
@@ -1045,37 +1088,149 @@ void print_map(const MapType & m)
 				resampleStale_++;
 		}
 
+		/** count (unique cliques, total logical cliques) across active components and isamCache_ */
+		std::pair<size_t, size_t> cliqueSharingStats() const
+		{
+			std::unordered_set<const gtsam::ISAM2Clique *> uniquePtrs;
+			size_t total = 0;
+			auto walk = [&](const std::shared_ptr<gtsam::ISAM2> &isam) {
+				if (!isam)
+					return;
+				std::vector<gtsam::ISAM2::sharedClique> stack(isam->roots().begin(), isam->roots().end());
+				while (!stack.empty())
+				{
+					auto cl = stack.back();
+					stack.pop_back();
+					if (!cl)
+						continue;
+					total++;
+					uniquePtrs.insert(cl.get());
+					stack.insert(stack.end(), cl->children.begin(), cl->children.end());
+				}
+			};
+			for (const auto &c : components_)
+				walk(c.isam);
+			for (const auto &kv : isamCache_)
+				walk(kv.second.isam);
+			return {uniquePtrs.size(), total};
+		}
+
 		/** isam update with the pending edges and nodes of c */
 		gtsam::ISAM2Result isamUpdate(VectorGLMBComponent6D &c)
 		{
-			if (config.isamUnconstrainedOrdering_)
-				return c.isam->update(c.new_edges, c.new_nodes, c.removed_edges, gtsam::FastMap<gtsam::Key, int>());
-			if (!config.eliminateLandmarksFirst_)
-				return c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
-			// poses go last in the elimination order, so a pose seen with many landmarks does not fill in a dense block over them
-			// only poses that still have factors after this update may be constrained
-			std::vector<int> numFactors(c.poses_.size(), 0);
+			gtsam::ISAM2UpdateParams params;
+			params.removeFactorIndices = c.removed_edges;
 			const auto &index = c.isam->getVariableIndex();
-			for (int k = 0; k < c.poses_.size(); k++)
+
+			if (config.isamUnconstrainedOrdering_)
 			{
-				auto it = index.find(k);
-				if (it != index.end())
-					numFactors[k] = it->second.size();
+				params.constrainedKeys = gtsam::FastMap<gtsam::Key, int>();
 			}
-			const auto &factors = c.isam->getFactorsUnsafe();
-			for (auto i : c.removed_edges)
-				for (auto key : factors[i]->keys())
-					if (key < c.poses_.size())
-						numFactors[key]--;
-			for (auto &f : c.new_edges)
-				for (auto key : f->keys())
-					if (key < c.poses_.size())
-						numFactors[key]++;
-			gtsam::FastMap<gtsam::Key, int> groups;
-			for (int k = 0; k < c.poses_.size(); k++)
-				if (numFactors[k] > 0)
-					groups[k] = 1;
-			return c.isam->update(c.new_edges, c.new_nodes, c.removed_edges, groups);
+			else if (config.eliminateLandmarksFirst_ || config.isamWindowOrdering_)
+			{
+				// poses go last in the elimination order, so a pose seen with many landmarks does not fill in a dense block over them
+				// only variables that still have factors after this update may be constrained
+				const size_t nPoses = c.poses_.size();
+				std::vector<int> numFactors(nPoses, 0);
+				std::vector<int> numVelFactors, numBiasFactors;
+				const bool groupImu = config.isamGroupImuWithPose_ && config.imu_;
+				if (groupImu)
+				{
+					numVelFactors.assign(nPoses, 0);
+					numBiasFactors.assign(nPoses, 0);
+				}
+				for (size_t k = 0; k < nPoses; k++)
+				{
+					auto it = index.find(k);
+					if (it != index.end())
+						numFactors[k] = it->second.size();
+					if (groupImu)
+					{
+						auto iv = index.find(velKey(k));
+						if (iv != index.end())
+							numVelFactors[k] = iv->second.size();
+						auto ib = index.find(biasKey(k));
+						if (ib != index.end())
+							numBiasFactors[k] = ib->second.size();
+					}
+				}
+				auto adjustKey = [&](gtsam::Key key, int delta) {
+					if (key < nPoses)
+						numFactors[key] += delta;
+					else if (groupImu && isNavKey(key))
+					{
+						gtsam::Symbol sym(key);
+						size_t idx = sym.index();
+						if (idx < nPoses)
+						{
+							if (sym.chr() == 'v')
+								numVelFactors[idx] += delta;
+							else if (sym.chr() == 'b')
+								numBiasFactors[idx] += delta;
+						}
+					}
+				};
+				const auto &factors = c.isam->getFactorsUnsafe();
+				for (auto i : c.removed_edges)
+					for (auto key : factors[i]->keys())
+						adjustKey(key, -1);
+				for (auto &f : c.new_edges)
+					for (auto key : f->keys())
+						adjustKey(key, +1);
+				gtsam::FastMap<gtsam::Key, int> groups;
+				for (size_t k = 0; k < nPoses; k++)
+				{
+					int g = (config.isamWindowOrdering_ && (int)k >= minpose_) ? 2 : 1;
+					if (numFactors[k] > 0)
+						groups[k] = g;
+					if (groupImu)
+					{
+						if (numVelFactors[k] > 0)
+							groups[velKey(k)] = g;
+						if (numBiasFactors[k] > 0)
+							groups[biasKey(k)] = g;
+					}
+				}
+				params.constrainedKeys = std::move(groups);
+			}
+
+			if (config.isamNoRelinEveryN_ > 0 && minpose_ > 0)
+			{
+				if (iteration_ % config.isamNoRelinEveryN_ == 0)
+				{
+					if (config.isam2_parameters.relinearizeSkip > 1)
+						params.force_relinearize = true;
+				}
+				else
+				{
+					gtsam::FastList<gtsam::Key> noRelin;
+					for (int k = 0; k < minpose_ && k < (int)c.poses_.size(); k++)
+					{
+						if (index.find(k) != index.end())
+							noRelin.push_back(k);
+						if (config.imu_)
+						{
+							if (index.find(velKey(k)) != index.end())
+								noRelin.push_back(velKey(k));
+							if (index.find(biasKey(k)) != index.end())
+								noRelin.push_back(biasKey(k));
+						}
+					}
+					const double maxStamp = c.poses_[maxpose_ - 1].stamp;
+					for (const auto &lm : c.landmarks_)
+					{
+						if (lm.birthTime_ > maxStamp)
+							break;
+						if (lm.numDetections_ > 0 && !lm.is_detected.empty() && *lm.is_detected.rbegin() < minpose_)
+							if (index.find(lm.id) != index.end())
+								noRelin.push_back(lm.id);
+					}
+					if (!noRelin.empty())
+						params.noRelinKeys = std::move(noRelin);
+				}
+			}
+
+			return c.isam->update(c.new_edges, c.new_nodes, params);
 		}
 
 		/**
@@ -1333,18 +1488,8 @@ void print_map(const MapType & m)
 		std::map<double, std::vector<StampedPose>> stallTop_; /**< dumpStallTop: best hypotheses since coverage last advanced, by weight */
 		int stallTopCover_ = -1;
 		size_t indetDumped_ = 0;
-		/** iSAM2 and its factor-index bookkeeping for one hypothesis */
-		struct IsamState
-		{
-			double weight;
-			std::shared_ptr<gtsam::ISAM2> isam;
-			gtsam::Values estimate;
-			boost::bimap<int, int> odometry_indices;
-			boost::bimap<std::array<int, 3>, int> landmark_edge_indices;
-			boost::bimap<std::pair<int, int>, int> imu_indices;
-		};
 		std::unordered_map<uint64_t, IsamState> isamCache_; /**< isamCacheSize: by daHash of the hypothesis */
-		std::atomic<size_t> resampleHeld_{0}, resampleCached_{0}, resampleRebuilt_{0}, resampleStale_{0};
+		std::atomic<size_t> resampleHeld_{0}, resampleCached_{0}, resampleSibling_{0}, resampleRebuilt_{0}, resampleStale_{0};
 		std::atomic<size_t> lmDemoted_{0}, lmGatedLast_{0}; /**< gate_stats.csv: landmarks dropped from iSAM2 so far, gated landmarks in the last weighted component */
 		
 		EstimateWeight gt_est;
@@ -1607,7 +1752,10 @@ void print_map(const MapType & m)
 			{
 				if ((it->second.weight - maxw) / temp_ < -config.visitedPruneLogRatio_)
 				{
-					visitedTombstones_[daHash(it->first)] = it->second.weight;
+					uint64_t h = daHash(it->first);
+					visitedTombstones_[h] = it->second.weight;
+					if (config.isamPersistentSharing_)
+						isamCache_.erase(h);
 					it = visited_.erase(it);
 				}
 				else
@@ -1631,7 +1779,10 @@ void print_map(const MapType & m)
 			{
 				if (it->second.weight <= threshold)
 				{
-					visitedTombstones_[daHash(it->first)] = it->second.weight;
+					uint64_t h = daHash(it->first);
+					visitedTombstones_[h] = it->second.weight;
+					if (config.isamPersistentSharing_)
+						isamCache_.erase(h);
 					it = visited_.erase(it);
 					numDrop--;
 				}
@@ -1687,6 +1838,28 @@ void print_map(const MapType & m)
 			r1 = fmod(r1 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
 			r2 = fmod(r2 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
 		}
+		std::unordered_map<uint64_t, IsamState> prevActive;
+		if (config.isamPersistentSharing_)
+		{
+			std::unordered_set<uint64_t> needed;
+			for (size_t i = 0; i < da1s.size(); i++)
+			{
+				uint64_t h = daHash(da1s[i]->first);
+				if (!isamCache_.count(h))
+					needed.insert(h);
+			}
+			if (!needed.empty())
+			{
+				for (const auto &comp : components_)
+				{
+					if (!comp.isam || !std::isfinite(comp.logweight_))
+						continue;
+					uint64_t h = daHash(comp.DA_bimap_);
+					if (needed.count(h) && !prevActive.count(h))
+						prevActive.emplace(h, IsamState{comp.logweight_, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
+				}
+			}
+		}
 		// components are independent; the diagnostic csv and crossover stay sequential
 		#pragma omp parallel for schedule(dynamic) if (config.dumpIndeterminate_ == 0 && !config.doCrossover)
 		for (int i = 0; i < components_.size(); i++)
@@ -1713,7 +1886,7 @@ void print_map(const MapType & m)
 					<< (std::find(heldHash.begin(), heldHash.end(), daHash(da1->first)) != heldHash.end()) << "\n";
 			}
 
-			bool syncIsam = config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0;
+			bool syncIsam = config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0 || config.isamPersistentSharing_;
 			uint64_t heldBefore = syncIsam ? daHash(c.DA_bimap_) : 0;
 			if (config.doCrossover){
 				auto da = sexyTime(da1->first , da2->first);
@@ -1725,7 +1898,7 @@ void print_map(const MapType & m)
 			if (config.mergeLog_)
 				mergeDiag_[i].parentWeight = da1->second.weight;
 			if (syncIsam)
-				syncIsamOnResample(c, heldBefore);
+				syncIsamOnResample(c, heldBefore, config.isamPersistentSharing_ ? &prevActive : nullptr);
 			
 			for(int k = 0 ; k < c.poses_.size() ; k++){
 
@@ -2273,6 +2446,20 @@ void print_map(const MapType & m)
 			config.fullWindowAtEnd_ = node["fullWindowAtEnd"].as<bool>();
 		if (node["isamCacheSize"])
 			config.isamCacheSize_ = node["isamCacheSize"].as<size_t>();
+		if (node["isamPersistentSharing"])
+			config.isamPersistentSharing_ = node["isamPersistentSharing"].as<bool>();
+		if (node["isamWindowOrdering"])
+			config.isamWindowOrdering_ = node["isamWindowOrdering"].as<bool>();
+		if (node["isamGroupImuWithPose"])
+			config.isamGroupImuWithPose_ = node["isamGroupImuWithPose"].as<bool>();
+		if (node["isamNoRelinEveryN"])
+			config.isamNoRelinEveryN_ = node["isamNoRelinEveryN"].as<int>();
+		if (node["daExtraEveryN"])
+			config.daExtraEveryN_ = node["daExtraEveryN"].as<int>();
+		if (node["birthDeathAfterGibbs"])
+			config.birthDeathAfterGibbs_ = node["birthDeathAfterGibbs"].as<bool>();
+		if (node["fastMetaTol"])
+			config.fastMetaTol_ = node["fastMetaTol"].as<double>();
 		if (node["dumpDACandidates"])
 			config.dumpDACandidates_ = node["dumpDACandidates"].as<size_t>();
 		if (node["scaleLogWeight"])
@@ -2337,6 +2524,7 @@ void print_map(const MapType & m)
 		config.isam2_parameters.findUnusedFactorSlots = true; 
 		config.isam2_parameters.factorization = gtsam::ISAM2Params::Factorization::CHOLESKY ;
 		config.isam2_parameters.enablePartialRelinearizationCheck = node["enablePartialRelinearizationCheck"].as<bool>();
+		config.isam2_parameters.persistentBayesTree = config.isamPersistentSharing_;
 		if (node["isamDogleg"])
 			config.isamDogleg_ = node["isamDogleg"].as<double>();
 		if (config.isamDogleg_ > 0)
@@ -2668,7 +2856,7 @@ void print_map(const MapType & m)
 			}
 			// poses before minpose_ are keyposes only at multiples of keypose_skip
 			daMinpose_ = minpose_;
-			if (config.daExtraKeyposes_ > 0 && minpose_ > 0)
+			if (config.daExtraKeyposes_ > 0 && minpose_ > 0 && (config.daExtraEveryN_ <= 1 || iteration_ % config.daExtraEveryN_ == 0))
 				daMinpose_ = std::max(0, (minpose_ - 1) / config.keypose_skip * config.keypose_skip - (config.daExtraKeyposes_ - 1) * config.keypose_skip);
 			for (auto &c : components_)
 			{
@@ -2680,10 +2868,20 @@ void print_map(const MapType & m)
 					  << best_DA_max_detection_time_ << "  " << minpose_ << "\n";
 			std::cout << "iteration: " << iteration_ << " / " << numSteps << "\n";
 			optimize(config.numLevenbergIterations_);
-			if (config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0)
-				std::ofstream(config.resultFolder + "/resample_stats.txt")
-					<< "iteration " << iteration_ << " held " << resampleHeld_ << " cached " << resampleCached_
-					<< " rebuilt " << resampleRebuilt_ << " stale " << resampleStale_ << " cacheSize " << isamCache_.size() << "\n";
+			if (config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0 || config.isamPersistentSharing_)
+			{
+				std::ofstream sf(config.resultFolder + "/resample_stats.txt");
+				sf << "iteration " << iteration_ << " held " << resampleHeld_ << " cached " << resampleCached_
+				   << " sibling " << resampleSibling_ << " rebuilt " << resampleRebuilt_ << " stale " << resampleStale_
+				   << " cacheSize " << isamCache_.size();
+				if (config.isamPersistentSharing_ && (iteration_ % 50 == 0 || iteration_ == numSteps - 1))
+				{
+					auto [uniq, tot] = cliqueSharingStats();
+					sf << " uniqueCliques " << uniq << " totalCliques " << tot
+					   << " sharingRatio " << (tot > 0 ? double(uniq) / double(tot) : 1.0);
+				}
+				sf << "\n";
+			}
 			if (config.mergeLM_ || config.splitLM_ || !config.mergeTwinMaxBits_.empty() || config.mergeMHTries_ > 0)
 				std::ofstream(config.resultFolder + "/merge_split.csv", std::ios::app)
 					<< iteration_ << "," << mergeCount_ << "," << splitCount_ << "," << mergeTwinCount_ << "," << mergeMHTried_ << "," << mergeMHAccepted_ << "\n";
@@ -2832,11 +3030,11 @@ void print_map(const MapType & m)
 
 		c.imuVelPred.clear();
 		const int m = max_detection_time;
-		if (config.imu_ && c.current_estimate.exists(velKey(m)) && c.current_estimate.exists(biasKey(m)))
+		if (config.imu_ && c.current_estimate.read().exists(velKey(m)) && c.current_estimate.read().exists(biasKey(m)))
 		{
 			// frames after the last associated one: IMU prediction from its pose, velocity and bias
-			gtsam::NavState state(c.poses_[m].pose, c.current_estimate.at<gtsam::Vector3>(velKey(m)));
-			auto bias = c.current_estimate.at<gtsam::imuBias::ConstantBias>(biasKey(m));
+			gtsam::NavState state(c.poses_[m].pose, c.current_estimate.read().at<gtsam::Vector3>(velKey(m)));
+			auto bias = c.current_estimate.read().at<gtsam::imuBias::ConstantBias>(biasKey(m));
 			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, bias);
 			for (int k = m + 1; k < maxpose_; k++)
 			{
@@ -2869,11 +3067,11 @@ void print_map(const MapType & m)
 			}
 		}
 
-		if (config.perturbImu_ > 0 && config.imu_ && c.current_estimate.exists(velKey(startk)) && c.current_estimate.exists(biasKey(startk)))
+		if (config.perturbImu_ > 0 && config.imu_ && c.current_estimate.read().exists(velKey(startk)) && c.current_estimate.read().exists(biasKey(startk)))
 		{
 			// one sample of IMU noise integrated from startk; each pose moves by the noisy-vs-clean integration difference
-			gtsam::NavState s0(c.poses_[startk].pose, c.current_estimate.at<gtsam::Vector3>(velKey(startk)));
-			auto bias = c.current_estimate.at<gtsam::imuBias::ConstantBias>(biasKey(startk));
+			gtsam::NavState s0(c.poses_[startk].pose, c.current_estimate.read().at<gtsam::Vector3>(velKey(startk)));
+			auto bias = c.current_estimate.read().at<gtsam::imuBias::ConstantBias>(biasKey(startk));
 			gtsam::PreintegratedCombinedMeasurements clean(imuParams_, bias), noisy(imuParams_, bias);
 			gtsam::Vector6 drift = gtsam::Vector6::Zero();
 			for (int k = startk + 1; k < maxpose_; k++)
@@ -2961,7 +3159,7 @@ void print_map(const MapType & m)
 			updateGraph(c);
 
 			c.isam_result = isamUpdate(c);
-			c.current_estimate = isamEstimate(c);
+			c.current_estimate.reset(isamEstimate(c));
 			loadEstimate(c);
 
 
@@ -3202,29 +3400,17 @@ void print_map(const MapType & m)
 
 
 			{
-				// do{
-				// checkGraph(c);
-				 //selectNN(c);
-				// checkGraph(c);
-				expectedChange += sampleDA(c);
-
-
-				if (iteration_ % config.birthDeathNumIter_ == 0)
-				{
+				auto runBirthDeath = [&]() {
 					switch ((iteration_ / config.birthDeathNumIter_) % 3)
 					{
 					case 0:
-						 expectedChange += sampleLMDeath(c);
-						// expectedChange += mergeLM(c);
+						expectedChange += sampleLMDeath(c);
 						break;
 					case 1:
-						 expectedChange += sampleLMBirth(c);
-						// expectedChange += mergeLM(c);
+						expectedChange += sampleLMBirth(c);
 						break;
-
 					case 2:
-						 expectedChange += sampleLMBirth(c);
-						 //expectedChange += mergeLM(c);
+						expectedChange += sampleLMBirth(c);
 						break;
 					}
 					if (config.mergeLM_)
@@ -3233,7 +3419,13 @@ void print_map(const MapType & m)
 						splitLM(c);
 					if (!config.mergeTwinMaxBits_.empty())
 						mergeTwins(c);
+				};
 
+				expectedChange += sampleDA(c);
+
+				if (!config.birthDeathAfterGibbs_ && iteration_ % config.birthDeathNumIter_ == 0)
+				{
+					runBirthDeath();
 
 					checkGraph(c);
 					updateGraph(c);
@@ -3244,18 +3436,14 @@ void print_map(const MapType & m)
 					}catch(const std::exception& e){
 						dumpIndeterminate(c, e);
 						std::cout << termcolor::red <<  e.what();
-						//std::cout << "caught exception saving graph to graph.isam \n";
-						//gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.isam->calculateBestEstimate(), "graph.isam"	);
-						//c.isam->getFactorsUnsafe().saveGraph("graph.dot");
 						std::cout << "threadnum: "<<  threadnum << " \n";
 						std::cout << termcolor::reset ;
 						c.logweight_ = -std::numeric_limits<double>::infinity();
-						// throw e;
 						rebuildIsam(c);
 						continue;
 						
 					}
-					c.current_estimate = isamEstimate(c);
+					c.current_estimate.reset(isamEstimate(c));
 					loadEstimate(c);
 
 					moveBirth(c);
@@ -3277,40 +3465,17 @@ void print_map(const MapType & m)
 				{
 					if(ng%2==0){
 						expectedChange += sampleDA(c);
-						//reverseSampleDA(c);
 					}else if (multiOctave()){
 						// reverseSampleDA gives a landmark at most one measurement per frame
 						sampleDA(c);
 					}else{
 						reverseSampleDA(c);
-						//expectedChange += sampleDA(c);
 					}
-
-
-
 				}
+				if (config.birthDeathAfterGibbs_ && iteration_ % config.birthDeathNumIter_ == 0)
+					runBirthDeath();
 				if (config.mergeMHTries_ > 0)
 					mergeMH(c);
-
-
-				// if (iteration_ % config.birthDeathNumIter_ == 0)
-				// {
-				// 	switch ((iteration_ / config.birthDeathNumIter_) % 3)
-				// 	{
-				// 	case 0:
-				// 		 expectedChange += sampleLMBirth(c);
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-				// 	case 1:
-				// 		 expectedChange += sampleLMDeath(c);
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-
-				// 	case 2:
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-				// 	}
-				// }
 			}
 
 
@@ -3340,7 +3505,7 @@ void print_map(const MapType & m)
 					continue;
 			}
 			
-			c.current_estimate = isamEstimate(c);
+			c.current_estimate.reset(isamEstimate(c));
 			
 			
 			loadEstimate(c);
@@ -3381,7 +3546,7 @@ void print_map(const MapType & m)
 			EstimateWeight to_insert;
 			to_insert.weight = c.logweight_;
 			to_insert.trajectory.resize(c.poses_.size() );
-			to_insert.estimate = c.current_estimate;
+			to_insert.estimate = c.current_estimate.read();
 			int max_detection_time_ = std::max(maxpose_ - 1, 0);
 			while (max_detection_time_ > 0 && c.DA_bimap_[max_detection_time_].size() == 0)
 			{
@@ -3396,7 +3561,7 @@ void print_map(const MapType & m)
 				c.poses_[numpose].pose = c.poses_[max_detection_time_].pose;
 			}
 			auto pair = std::make_pair(c.DA_bimap_, to_insert);
-			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0) ? daHash(pair.first) : 0;
+			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0 || config.isamPersistentSharing_) ? daHash(pair.first) : 0;
 
 
 			for ( int numpose =minpose_+1 ; numpose < maxpose_; numpose++){
@@ -3455,7 +3620,12 @@ void print_map(const MapType & m)
 			{
 				cacheState = !isamCache_.count(pairHash) && (isamCache_.size() < config.isamCacheSize_ || c.logweight_ > cacheMin()->second.weight);
 				if (cacheState)
-					state = {c.logweight_, std::make_shared<gtsam::ISAM2>(*c.isam), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
+				{
+					auto isamSnap = config.isamPersistentSharing_
+										? c.isam->fork()
+										: std::make_shared<gtsam::ISAM2>(*c.isam);
+					state = {c.logweight_, std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
+				}
 			}
 
 			{
@@ -3508,7 +3678,7 @@ void print_map(const MapType & m)
 					if (iteration_ - lastGraphWriteIteration_ >= 10)
 					{
 						lastGraphWriteIteration_ = iteration_;
-						gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.current_estimate, filename_g2o.str()	);
+						gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.current_estimate.read(), filename_g2o.str()	);
 						c.isam->saveGraph(filename_dot.str() );
 					}
 					// std::cout << "globalchi2 " << c.isam_result.getErrorAfter() << "\n";
@@ -3538,6 +3708,8 @@ void print_map(const MapType & m)
 					}
 					for (auto i = visited_.begin(), last = visited_.end(); i != last; ) {
 					if (i->second.weight < bestWeight_-config.maxWeightDifference ) {
+						if (config.isamPersistentSharing_)
+							isamCache_.erase(daHash(i->first));
 						i = visited_.erase(i);
 					} else {
 						++i;
@@ -3700,19 +3872,26 @@ void print_map(const MapType & m)
 			}
 		}
 		logw += lm_exist_w;
-		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate);
+		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate.read());
 		// Laplace term -0.5*log det(H). The Bayes tree is whitened, so H = R^T R and
 		// log det(H) = 2 * sum over cliques of log det(R_clique).
-		double logDetR = 0;
-		std::vector<gtsam::ISAM2::sharedClique> cliques(c.isam->roots().begin(), c.isam->roots().end());
-		while (!cliques.empty())
+		if (config.isamPersistentSharing_)
 		{
-			auto clique = cliques.back();
-			cliques.pop_back();
-			logDetR += clique->conditional()->logDeterminant();
-			cliques.insert(cliques.end(), clique->children.begin(), clique->children.end());
+			c.logDetH_ = c.isam->logDeterminant();
 		}
-		c.logDetH_ = 2 * logDetR;
+		else
+		{
+			double logDetR = 0;
+			std::vector<gtsam::ISAM2::sharedClique> cliques(c.isam->roots().begin(), c.isam->roots().end());
+			while (!cliques.empty())
+			{
+				auto clique = cliques.back();
+				cliques.pop_back();
+				logDetR += clique->conditional()->logDeterminant();
+				cliques.insert(cliques.end(), clique->children.begin(), clique->children.end());
+			}
+			c.logDetH_ = 2 * logDetR;
+		}
 		// maxRelDepthSigma: gated landmarks are not in iSAM2, so add their residuals and Laplace term here, poses held fixed
 		int numGated = 0;
 		if (config.maxRelDepthSigma_ > 0)
@@ -3773,16 +3952,17 @@ void print_map(const MapType & m)
 			updateImuGraph(c, max_detection_time);
 		for (int k = 1; k <= max_detection_time && !config.imu_; k++)
 		{
-			auto it = c.odometry_indices.left.find(k-1);
+			const auto &odoLeft = c.odometry_indices.read().left;
+			auto it = odoLeft.find(k-1);
 			bool allKeyposes = true;
 			for (auto key : c.odometries_[k-1]->keys())
 				allKeyposes = allKeyposes && c.poses_[key].isKeypose;
 			if(allKeyposes){
-				if (it == c.odometry_indices.left.end() ){
+				if (it == odoLeft.end() ){
 					c.new_edges.push_back(c.odometries_[k-1]);
 				}
 			}else{
-				if (it != c.odometry_indices.left.end() ){
+				if (it != odoLeft.end() ){
 					c.removed_edges.push_back(it->second);
 				}
 			}
@@ -3811,85 +3991,59 @@ void print_map(const MapType & m)
 				if (c.poses_[k].Z_[iter->first]){
 					if (c.poses_[k].Z_[iter->first]->key2() == iter->second){
 						// measurement found , it should have an index
-
-						std::array<int , 3> association = {k , iter->first , iter->second };
-
-						auto it_index_left  = c.landmark_edge_indices.left.find(association);
-						auto found_index = it_index_left->second;
-						assert(it_index_left !=c.landmark_edge_indices.left.end() );
-						
+						int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
+						assert(found_index >= 0);
+						(void)found_index;
 					}else{
-
-						
 						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
 							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 
 						//measurement not found , it should not have an index
-						std::array<int , 3> association = {k , iter->first , iter->second };
-
-						auto it_index_left  = c.landmark_edge_indices.left.find(association);
-						auto found_index = it_index_left->second;
-						assert(it_index_left ==c.landmark_edge_indices.left.end() );
-						
+						assert(c.landmark_edge_indices.findLeft(k, iter->first, iter->second) < 0);
 					}
 				}else{
-
-
 					//measurement not found , it should not have an index
-					std::array<int , 3> association = {k , iter->first , iter->second };
-
-					auto it_index_left  = c.landmark_edge_indices.left.find(association);
-					auto found_index = it_index_left->second;
-					if (it_index_left != c.landmark_edge_indices.left.end()){
+					int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
+					if (found_index >= 0){
 						c.poses_[k].Z_[iter->first] = std::dynamic_pointer_cast<StereoMeasurementEdge>(c.isam->getFactorsUnsafe()[found_index] );
 					}else{
 						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
 							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
-
 					}
-					
-
 				}
 				
 
 			}
 		}
 
-		for (auto it: c.landmark_edge_indices.left){
-			
-			int k = it.first[0];
-			int nz = it.first[1];
-			int lmid = it.first[2];
-
+		c.landmark_edge_indices.forEach([&](int k, int nz, int lmid, int factorIdx){
 			auto bimap_it = c.DA_bimap_[k].left.find(nz);
 
-			if (bimap_it ==  c.DA_bimap_[k].left.end() || !c.poses_[k].isKeypose || (gate && !c.lmInGraph[lmid - c.landmarks_[0].id])){
-				c.poses_[k].Z_[nz] = NULL; 
-				c.removed_edges.push_back(it.second);
+			if (bimap_it == c.DA_bimap_[k].left.end() || !c.poses_[k].isKeypose || (gate && !c.lmInGraph[lmid - c.landmarks_[0].id])){
+				c.poses_[k].Z_[nz] = NULL;
+				c.removed_edges.push_back(factorIdx);
 			}else{
 				if(bimap_it->second != lmid){
 					// Z_ is empty when the measurement moved to a gated landmark after Z_ was reset
 					if (!c.poses_[k].Z_[nz] || c.poses_[k].Z_[nz]->keys()[1] == lmid){
-						c.poses_[k].Z_[nz] = NULL; 
-
+						c.poses_[k].Z_[nz] = NULL;
 					}else{
 						assert(c.poses_[k].Z_[nz]->keys()[1] == bimap_it->second);
 					}
-					c.removed_edges.push_back(it.second);
+					c.removed_edges.push_back(factorIdx);
 				}
 			}
-			
-		}
+		});
 
 
 
 		
-		
+		const auto &curEst = c.current_estimate.read();
 		for (int k = 0; k <= max_detection_time; k++)
 		{
-			if (!c.current_estimate.exists(k) ){
+			if (!curEst.exists(k) ){
 				c.new_nodes.insert(k,c.poses_[k].pose);
 			}
 
@@ -3899,7 +4053,7 @@ void print_map(const MapType & m)
 		for(auto &lm: c.landmarks_){
 			if (lm.numDetections_ > 0 && !lmGated(c, lm)){
 
-				if (!c.current_estimate.exists(lm.id)){
+				if (!curEst.exists(lm.id)){
 					c.new_nodes.insert(lm.id, lm.position);
 				}
 			}
@@ -5527,8 +5681,8 @@ void print_map(const MapType & m)
 		c.isam = std::make_shared<gtsam::ISAM2>(config.isam2_parameters);
 		c.landmark_edge_indices.clear();
 		c.removed_edges.clear();
-		c.odometry_indices.clear();
-		c.imu_indices.clear();
+		c.odometry_indices.reset(VectorGLMBComponent6D::OdometryIndexMap{});
+		c.imu_indices.reset(VectorGLMBComponent6D::ImuIndexMap{});
 		c.new_edges.resize (0);
 		c.new_nodes.clear();
 
@@ -5551,7 +5705,7 @@ void print_map(const MapType & m)
 		
 
 		c.isam_result = isamUpdate(c);
-		c.current_estimate = isamEstimate(c);
+		c.current_estimate.reset(isamEstimate(c));
 		loadEstimate(c);
 
 
@@ -5561,14 +5715,39 @@ void print_map(const MapType & m)
 		thread_local std::vector<std::pair<int, int>> sig;
 		thread_local std::vector<int> bins;
 		thread_local std::vector<double> lvl0;
+		const bool fastMeta = config.fastMetaTol_ >= 0.0;
+		const double fastTol2 = fastMeta ? config.fastMetaTol_ * config.fastMetaTol_ : 0.0;
+		const double maxStamp = maxpose_ > 0 ? c.poses_[maxpose_ - 1].stamp : std::numeric_limits<double>::infinity();
 
 		for (auto &map_point : c.landmarks_)
 		{
+			if (fastMeta && map_point.birthTime_ > maxStamp)
+				break;
 			if (idleBirth(c, map_point))
 				continue;
 			auto &mc = map_point.meta_;
 			if (map_point.numDetections_ > 0)
 			{
+				if (fastMeta && mc.geomValid && mc.n == map_point.numDetections_ &&
+					(map_point.position - mc.lastPos).squaredNorm() <= fastTol2 &&
+					mc.lastPoseT.size() == mc.sig.size())
+				{
+					bool unchanged = true;
+					for (size_t si = 0; si < mc.sig.size(); si++)
+					{
+						int k = mc.sig[si].first;
+						int nz = mc.sig[si].second;
+						auto it = c.DA_bimap_[k].left.find(nz);
+						if (it == c.DA_bimap_[k].left.end() || it->second != map_point.id ||
+							(c.poses_[k].pose.translation() - mc.lastPoseT[si]).squaredNorm() > fastTol2)
+						{
+							unchanged = false;
+							break;
+						}
+					}
+					if (unchanged)
+						continue;
+				}
 				map_point.hasBirthDesc_ = false;
 				map_point.normalVector.setZero();
 				double avg_depth = 0;
@@ -5664,9 +5843,18 @@ void print_map(const MapType & m)
 					}
 				}
 				map_point.normalVector.normalize();
+				if (fastMeta)
+				{
+					mc.lastPos = map_point.position;
+					mc.lastPoseT.resize(mc.sig.size());
+					for (size_t si = 0; si < mc.sig.size(); si++)
+						mc.lastPoseT[si] = c.poses_[mc.sig[si].first].pose.translation();
+					mc.geomValid = true;
+				}
 			}
 			else
 			{
+				mc.geomValid = false;
 				map_point.normalVector = (map_point.position - map_point.birthPose->pose.translation()).normalized();
 				// most landmarks are undetected birth candidates; rewriting their constant birth descriptors is all cache misses
 				if (!map_point.hasBirthDesc_)
@@ -6239,7 +6427,7 @@ void print_map(const MapType & m)
 
 
 
-		for (auto it:c.current_estimate){
+		for (auto it : c.current_estimate.read()){
 			if (isNavKey(it.key))
 				continue;
 			if (it.key  < c.poses_.size()){
@@ -6256,9 +6444,11 @@ void print_map(const MapType & m)
 
 
 		for (auto index: c.removed_edges){
-			auto result_lm = c.landmark_edge_indices.right.erase(index);
-			auto result_odo = c.odometry_indices.right.erase(index) ;
-			auto result_imu = c.imu_indices.right.erase(index);
+			bool result_lm = c.landmark_edge_indices.eraseRight(index);
+			bool result_odo = !result_lm && c.odometry_indices.read().right.find(index) != c.odometry_indices.read().right.end()
+								  ? (c.odometry_indices.write().right.erase(index) > 0) : false;
+			bool result_imu = !result_lm && !result_odo && c.imu_indices.read().right.find(index) != c.imu_indices.read().right.end()
+								  ? (c.imu_indices.write().right.erase(index) > 0) : false;
 			assert(result_lm || result_odo || result_imu);
 		}
 		c.removed_edges.clear();
@@ -6272,11 +6462,11 @@ void print_map(const MapType & m)
 			auto k0 = c.new_edges.at(i)->keys()[0];
 			auto k1 = c.new_edges.at(i)->keys()[1];
 			if (std::dynamic_pointer_cast<gtsam::CombinedImuFactor>(c.new_edges.at(i))){
-				c.imu_indices.insert({{(int)k0, (int)c.new_edges.at(i)->keys()[2]}, indices[i]});
+				c.imu_indices.write().insert({{(int)k0, (int)c.new_edges.at(i)->keys()[2]}, (int)indices[i]});
 			}else if (k1 < c.poses_.size()){
 				// second key is a pose , so this is odometry
 
-				c.odometry_indices.insert( {k0 , indices[i]});
+				c.odometry_indices.write().insert( {(int)k0 , (int)indices[i]});
 
 			}else{
 				// the measurement whose factor this is (several with multiOctave)
@@ -6290,19 +6480,12 @@ void print_map(const MapType & m)
 						break;
 					}
 
-				std::array<int , 3> association = {(int)k0 , it->second , (int)k1 };
+				assert(!c.landmark_edge_indices.hasRight((int)indices[i]));
+				assert(c.landmark_edge_indices.findLeft((int)k0, it->second, (int)k1) < 0);
 
-				auto it_index_left  = c.landmark_edge_indices.left.find(association);
-				auto found_index = it_index_left->second;
-				auto it_index_right  = c.landmark_edge_indices.right.find(indices[i]);
-				auto found_association = it_index_right->second;
-
-				assert( it_index_right == c.landmark_edge_indices.right.end() );
-				assert( it_index_left == c.landmark_edge_indices.left.end() );
-
-				auto result = c.landmark_edge_indices.insert({association , indices[i]});
-				
-				assert(result.second);
+				bool inserted = c.landmark_edge_indices.insert((int)k0, it->second, (int)k1, (int)indices[i]);
+				assert(inserted);
+				(void)inserted;
 			}
 		}
 		
@@ -6469,7 +6652,7 @@ void print_map(const MapType & m)
 		addImuPriors(c);
 
 		c.isam_result = isamUpdate(c);
-		c.current_estimate = isamEstimate(c);
+		c.current_estimate.reset(isamEstimate(c));
 		loadEstimate(c);
 
 

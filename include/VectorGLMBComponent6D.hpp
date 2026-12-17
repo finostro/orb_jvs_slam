@@ -32,12 +32,15 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <vector>
 #include <boost/bimap.hpp>
 #include <boost/bimap/multiset_of.hpp>
 #include <boost/container/allocator.hpp>
 
 
+#include <gtsam/base/CowPtr.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Point3.h>
 #include <gtsam/geometry/Cal3_S2Stereo.h>
@@ -106,6 +109,95 @@ struct FovCache {
 };
 
 /**
+ * Per-keypose copy-on-write index mapping stereo associations {k, nz, lmid} <-> iSAM2 factor index.
+ * Preserves lexicographical (k, nz, lmid) iteration order while sharing untouched keyposes zero-copy
+ * across cached IsamState snapshots and forked components.
+ */
+struct LandmarkEdgeIndex {
+	struct Entry {
+		int nz;
+		int lmid;
+		int factorIdx;
+	};
+
+	std::vector<gtsam::CowPtr<std::vector<Entry>>> byPose;
+	gtsam::CowPtr<std::vector<std::array<int, 3>>> byFactor;
+
+	void clear() {
+		byPose.clear();
+		byFactor.reset(std::vector<std::array<int, 3>>{});
+	}
+
+	int findLeft(int k, int nz, int lmid) const {
+		if (k < 0 || k >= static_cast<int>(byPose.size()))
+			return -1;
+		const auto &v = byPose[k].read();
+		auto it = std::lower_bound(
+			v.begin(), v.end(), std::pair<int, int>{nz, lmid},
+			[](const Entry &e, const std::pair<int, int> &key) {
+				return e.nz < key.first || (e.nz == key.first && e.lmid < key.second);
+			});
+		if (it != v.end() && it->nz == nz && it->lmid == lmid)
+			return it->factorIdx;
+		return -1;
+	}
+
+	bool hasRight(int factorIdx) const {
+		const auto &bf = byFactor.read();
+		return factorIdx >= 0 && factorIdx < static_cast<int>(bf.size()) && bf[factorIdx][0] >= 0;
+	}
+
+	bool insert(int k, int nz, int lmid, int factorIdx) {
+		if (hasRight(factorIdx))
+			return false;
+		if (k >= static_cast<int>(byPose.size()))
+			byPose.resize(k + 1);
+		auto &v = byPose[k].write();
+		auto it = std::lower_bound(
+			v.begin(), v.end(), std::pair<int, int>{nz, lmid},
+			[](const Entry &e, const std::pair<int, int> &key) {
+				return e.nz < key.first || (e.nz == key.first && e.lmid < key.second);
+			});
+		if (it != v.end() && it->nz == nz && it->lmid == lmid)
+			return false;
+		v.insert(it, Entry{nz, lmid, factorIdx});
+		auto &bf = byFactor.write();
+		if (factorIdx >= static_cast<int>(bf.size()))
+			bf.resize(factorIdx + 1, {-1, -1, -1});
+		bf[factorIdx] = {k, nz, lmid};
+		return true;
+	}
+
+	bool eraseRight(int factorIdx) {
+		if (!hasRight(factorIdx))
+			return false;
+		auto &bf = byFactor.write();
+		const auto [k, nz, lmid] = bf[factorIdx];
+		bf[factorIdx] = {-1, -1, -1};
+		auto &v = byPose[k].write();
+		auto it = std::lower_bound(
+			v.begin(), v.end(), std::pair<int, int>{nz, lmid},
+			[](const Entry &e, const std::pair<int, int> &key) {
+				return e.nz < key.first || (e.nz == key.first && e.lmid < key.second);
+			});
+		if (it != v.end() && it->nz == nz && it->lmid == lmid) {
+			v.erase(it);
+			return true;
+		}
+		return false;
+	}
+
+	template <typename Fn>
+	void forEach(Fn &&fn) const {
+		for (int k = 0; k < static_cast<int>(byPose.size()); ++k) {
+			for (const auto &e : byPose[k].read()) {
+				fn(k, e.nz, e.lmid, e.factorIdx);
+			}
+		}
+	}
+};
+
+/**
  * Struct to store a single component of a VGLMB , with its own g2o optimizer
  */
 struct VectorGLMBComponent6D {
@@ -116,6 +208,8 @@ struct VectorGLMBComponent6D {
 	// measurement nz -> landmark key; a landmark may hold several measurements of one frame (pdOctaveRatio, one per octave)
 	typedef boost::bimap<int, boost::bimaps::multiset_of<int>, boost::container::allocator<int>> FrameBimap;
 	typedef std::vector<FrameBimap>  BimapType;
+	typedef boost::bimap<int, int> OdometryIndexMap;
+	typedef boost::bimap<std::pair<int, int>, int> ImuIndexMap;
 
 
 
@@ -123,7 +217,8 @@ struct VectorGLMBComponent6D {
 	gtsam::FactorIndices removed_edges;
 
 
-	gtsam::Values current_estimate, new_nodes;
+	gtsam::CowPtr<gtsam::Values> current_estimate;
+	gtsam::Values new_nodes;
 	std::shared_ptr<gtsam::ISAM2> isam;
 	gtsam::ISAM2Result isam_result;
 
@@ -142,14 +237,14 @@ struct VectorGLMBComponent6D {
 	std::vector<OrbslamPose> poses_;
 	std::vector<OrbslamPose*> keyposes_;
 	std::vector<gtsam::NoiseModelFactor::shared_ptr> odometries_;
-	boost::bimap<int , int > odometry_indices;
-	boost::bimap<std::pair<int, int>, int> imu_indices; /**< imu: (keypose a, next keypose b) -> iSAM2 factor index */
+	gtsam::CowPtr<OdometryIndexMap> odometry_indices;
+	gtsam::CowPtr<ImuIndexMap> imu_indices; /**< imu: (keypose a, next keypose b) -> iSAM2 factor index */
 	std::map<int, gtsam::Vector3> imuVelPred; /**< imu: predicted velocity of the frames after the last associated one */
 	
 	std::vector<OrbslamMapPoint> landmarks_;
 	std::vector<double> landmarksResetProb_, landmarksInitProb_;
 
-	boost::bimap<std::array<int , 3>, int > landmark_edge_indices;
+	LandmarkEdgeIndex landmark_edge_indices;
 	std::vector<char> lmInGraph; /**< maxRelDepthSigma: per landmark, whether it has been admitted to iSAM2 */
 
 	double logweight_ = -std::numeric_limits<double>::infinity(),

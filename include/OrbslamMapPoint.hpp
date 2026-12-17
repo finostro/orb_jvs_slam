@@ -106,6 +106,9 @@ namespace rfs
             std::vector<std::pair<int, ORBDescriptor>> scaleDesc;
             int modeBin = 0;
             int modeN = 0;
+            bool geomValid = false;
+            Eigen::Vector3d lastPos = Eigen::Vector3d::Zero();
+            std::vector<Eigen::Vector3d> lastPoseT;
         } meta_;
 
 

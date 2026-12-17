@@ -183,7 +183,7 @@ int main(int argc, char *argv[])
       if (settled)
         break;
     }
-    c.current_estimate = vglmb.isamEstimate(c);
+    c.current_estimate.reset(vglmb.isamEstimate(c));
     vglmb.loadEstimate(c);
     vglmb.moveBirth(c);
     vglmb.updateMetaStates(c);
