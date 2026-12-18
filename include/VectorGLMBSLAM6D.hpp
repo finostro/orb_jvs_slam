@@ -425,7 +425,7 @@ void print_map(const MapType & m)
 			 * Births enter every component at once with no detections, so promotion does not change any weight. */
 			bool adaptiveKeypose_ = false;
 			double kfMaxDt_ = 0.5;			 /**< promote once this many seconds passed since the last keypose (ORB-SLAM3 inertial) */
-			int kfMinGap_ = 3;				 /**< frames since the last keypose before a visual trigger can fire */
+			double kfMinDt_ = 0.15;			 /**< seconds since the last keypose before a visual trigger can fire (0.15 = 3 frames at 20 Hz) */
 			double kfRefRatio_ = 0.75;		 /**< overlap: promote when the fraction of the last keypose's mapped FoV landmarks still predicted in view drops below this */
 			double kfTrackRatio_ = 0.75;	 /**< track: promote when tracked landmarks < this * tracked at the last keypose; <= 0 disables */
 			int kfMinRefVis_ = 20;			 /**< overlap needs at least this many mapped landmarks in the last keypose's FoV */
@@ -1644,7 +1644,7 @@ void print_map(const MapType & m)
 		 *  weak:    distinct tracked landmarks < kfMinTracked
 		 *  track:   tracked < kfTrackRatio * tracked at the last keypose
 		 *  close:   close tracked < kfMinCloseTracked, close unassociated >= kfMinCloseUnassoc, parallax >= kfMinParallaxPx
-		 * All but time need kfMinGap frames since the last keypose.
+		 * All but time need kfMinDt seconds since the last keypose. Both time limits allow 1 ms of stamp rounding.
 		 */
 		void maybePromoteKeyposes()
 		{
@@ -1741,9 +1741,9 @@ void print_map(const MapType & m)
 					}
 				}
 				const char *reason = nullptr;
-				if (dt >= config.kfMaxDt_)
+				if (dt >= config.kfMaxDt_ - 1e-3)
 					reason = "time";
-				else if (gap >= config.kfMinGap_)
+				else if (dt >= config.kfMinDt_ - 1e-3)
 				{
 					if (nRefVis >= config.kfMinRefVis_ && overlap < config.kfRefRatio_)
 						reason = "overlap";
@@ -2775,8 +2775,8 @@ void print_map(const MapType & m)
 			config.adaptiveKeypose_ = node["adaptiveKeypose"].as<bool>();
 		if (node["kfMaxDt"])
 			config.kfMaxDt_ = node["kfMaxDt"].as<double>();
-		if (node["kfMinGap"])
-			config.kfMinGap_ = node["kfMinGap"].as<int>();
+		if (node["kfMinDt"])
+			config.kfMinDt_ = node["kfMinDt"].as<double>();
 		if (node["kfRefRatio"])
 			config.kfRefRatio_ = node["kfRefRatio"].as<double>();
 		if (node["kfTrackRatio"])
