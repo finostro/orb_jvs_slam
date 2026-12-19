@@ -37,17 +37,22 @@
 #include <Eigen/Core>
 #include <math.h>
 #include <vector>
+#include <atomic>
+#include <mutex>
 #include <algorithm>
+#include <chrono>
+#include <fstream>
 #include <stdio.h>
 #include <filesystem>
-#include "ceres/ceres.h"
 #include <unordered_map>
 #include <math.h>
 #include "GaussianGenerators.hpp"
+#include <unordered_set>
 #include "AssociationSampler.hpp"
 #include "OrbslamMapPoint.hpp"
 #include "OrbslamPose.hpp"
 #include "VectorGLMBComponent6D.hpp"
+#include "MotionPriorFactor.hpp"
 
 
 
@@ -62,7 +67,6 @@
 #include <misc/termcolor.hpp>
 
 #include <external/ORBextractor.h>
-#include <external/Converter.h>
 
 #include <opencv2/core/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -74,24 +78,8 @@
 
 #include "sophus/se3.hpp"
 
-#include <ros/ros.h>
-#include <tf2_ros/transform_broadcaster.h>
-#include <tf2_ros/static_transform_broadcaster.h>
-#include <tf2/LinearMath/Quaternion.h>
-#include <geometry_msgs/TransformStamped.h>
-
-#include <sensor_msgs/PointCloud2.h>
-#include <nav_msgs/Path.h>
-
-#include <pcl_conversions/pcl_conversions.h>
-#include <pcl/point_types.h>
-#include <pcl/PCLPointCloud2.h>
-#include <pcl/conversions.h>
-#include <pcl_ros/transforms.h>
-#include <pcl/filters/crop_box.h>
-#include <pcl/common/common.h>
-
-#include <visualization_msgs/Marker.h>
+#include <rclcpp/rclcpp.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 
 #include <gtsam/geometry/Pose3.h>
@@ -103,6 +91,8 @@
 #include <gtsam/slam/StereoFactor.h>
 
 #include <gtsam/nonlinear/ISAM2.h>
+#include <gtsam/navigation/CombinedImuFactor.h>
+#include <gtsam/inference/Symbol.h>
 #include <gtsam/slam/dataset.h>
 
 
@@ -132,8 +122,8 @@ namespace rfs
 	struct bimap_less
 	{
 		bool operator()(
-			const boost::bimap<int, int, boost::container::allocator<int>> x,
-			const boost::bimap<int, int, boost::container::allocator<int>> y) const
+			const VectorGLMBComponent6D::FrameBimap x,
+			const VectorGLMBComponent6D::FrameBimap y) const
 		{
 
 			return x.left < y.left;
@@ -221,6 +211,7 @@ void print_map(const MapType & m)
 
 		return dist;
 	}
+	inline uint64_t daHash(const VectorGLMBComponent6D::BimapType &da);
 	inline double dist2loglikelihood(int d){
 		double dd=d/255.0;
 		static  double a = std::log(1.0/8.0);
@@ -289,6 +280,9 @@ void print_map(const MapType & m)
 			gtsam::noiseModel::Diagonal::shared_ptr odom_noise; /** covariance of odometry*/
 			
 			gtsam::noiseModel::Robust::shared_ptr stereo_noise; /** covariance of stereo measurements*/
+			double stereoSigmaOctaveScale_ = 1; /**< stereo sigma at octave o is the stereoInfo sigma times this^o */
+			double stereoHuberK_ = 4; /**< Huber threshold of stereo factors in sigmas; <= 0 disables the robust kernel */
+			std::vector<gtsam::noiseModel::Robust::shared_ptr> stereoNoiseOct_; /**< stereo noise per octave */
 
 
 			std::string finalStateFile_;
@@ -302,6 +296,7 @@ void print_map(const MapType & m)
 			std::string eurocFolder_, eurocTimestampsFilename_ , resultFolder;
 
 			bool use_gui_;
+			long seed_ = -1;
 
 
 			Eigen::MatrixXd base_link_to_cam0;
@@ -331,7 +326,7 @@ void print_map(const MapType & m)
 
 			double stereo_baseline;
 			double stereo_baseline_f;
-			double stereo_init_max_depth;
+			double stereo_init_min_disparity;
 
 			Sophus::SE3<float> pose_left_to_right, pose_right_to_left;
 			Eigen::Matrix<float, 3, 3> rotation_matrix_left_to_right;
@@ -363,6 +358,68 @@ void print_map(const MapType & m)
 			int maxframe;
 			int staticframes;
 			double maxWeightDifference;
+			double visitedPruneLogRatio_ = 0; /**< >0: drop visited_ entries with (w - max w)/temp below -this */
+			int tbbMaxThreads_ = 0; /**< >0: cap TBB (iSAM2's internal parallelism) at this many threads */
+			double fovCacheTol_ = 0; /**< >0: updateFoV reuses pose/landmark visibility while they move less than this (m, and rad-ish) */
+			bool fovCacheVerify_ = false; /**< check every cached updateFoV against the full computation and abort on mismatch */
+			bool predictScale_ = false; /**< predict landmark scale from distance; otherwise every prediction is 0 (mfLogScaleFactor unset, associated landmarks skipped) */
+			bool predictScaleNoMargin_ = false; /**< with predictScale: predict from distance*scale without the 1.8 margin of mfMaxDistance */
+			std::string motionModel_ = "brownian"; /**< odometry prior: brownian, cv, ca or cj. odomInfo is the information of the chosen model's one-frame residual */
+			double accelerationDampingTime_ = 0; /**< with ca: acceleration decays as exp(-t/this); <=0 is undamped */
+			bool imu_ = true; /**< CombinedImuFactor between consecutive keyposes (spanning demoted frames) instead of the motion prior */
+			std::vector<double> imuNoise_ = {1.6968e-4, 2.0e-3, 1.9393e-5, 3.0e-3}; /**< gyro noise density, accel noise density, gyro random walk, accel random walk */
+			double imuInitTime_ = 1.0; /**< IMU seconds from the first frame, assumed static: gravity direction and gyro bias */
+			std::vector<double> imuPriorSigmas_ = {0.05, 0.2, 0.01}; /**< frame 0 priors: velocity, accel bias, gyro bias */
+			double perturbImu_ = 0; /**< >0 (with imu): perturb the window by integrating IMU noise scaled by this instead of perturbTrans/perturbRot */
+			size_t visitedMaxEntries_ = 0; /**< >0: keep at most this many visited_ entries, dropping the lowest weights */
+			double isamDogleg_ = 0; /**< >0: iSAM2 uses Powell's dogleg with this initial trust-region radius instead of Gauss-Newton */
+			bool rebuildIsamOnResample_ = false; /**< when a component is given a hypothesis its iSAM2 does not hold, rebuild the iSAM2 from that hypothesis instead of updating the old one */
+			double maxDistanceFactor_ = 0; /**< >0: a landmark's maxD is this times its level-0 distance (max with 1.05 x farthest detection) instead of 1.8 times; minD unchanged */
+			std::vector<double> descOctaveScale_; /**< 4 values: descriptor per-bit weight times value |D| (cutoff divided by it), D = measured octave - predicted octave, clamped to 3; the cutoff then only gates candidates, the weight has none */
+			bool scaleDescriptors_ = false; /**< a landmark keeps one descriptor per level-0 distance bin round(log(dist*1.2^octave)/log 1.2); a measurement is scored against the nearest bin, and refD is the mean level-0 distance of the most detected bin */
+			std::vector<double> descScaleCost_ = {0, 1, 0, 1, 0, 1, 0, 1}; /**< scaleDescriptors: per |bin offset| 0..3 (clamped), descriptor log likelihood = c + f * descriptorLogWeight * bits, as pairs c,f; candidates need it >= 200 * descriptorLogWeight, the weight has no cutoff */
+			std::vector<double> visHMM_; /**< [a, b, eps]: per-landmark visible/occluded Markov chain over its FoV keyposes, a = P(vis->vis), b = P(occ->vis) per keypose step, eps = slot PD while occluded; needs pdOctaveRatio */
+			double visInit_ = -1; /**< P(visible) at a landmark's first FoV keypose; <0: stationary b/(1-a+b) */
+			std::vector<double> visPDAngles_; /**< upper edges (deg) of the viewing-angle bins of visPD; the last bin is open */
+			std::vector<double> visPD_; /**< visible-state slot PD, row per angle bin, columns octave offset -3..3; empty: slotPD(base PD, D) */
+			bool mergeTwinAll_ = false; /**< mergeTwins merges every twin pair of the sampled keypose, each with probability mergeTwinProb, instead of one */
+			double mergeTwinProb_ = 1;
+			bool twinDiag_ = false; /**< write twin_diag.csv */
+			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
+			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
+			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
+			bool mergeLog_ = false; /**< write merge_log.csv */
+			/** mergeMH: after the Gibbs sweeps, up to mergeMHTries landmark pairs within mergeMHRadius and mergeMHMaxBits descriptor bits
+			 * are merged ungated and accepted with probability min(1, exp(change of their weight terms)) */
+			int mergeMHTries_ = 0;
+			double mergeMHRadius_ = 0.1;
+			int mergeMHMaxBits_ = 60;
+			int daExtraKeyposes_ = 0; /**< sampleDA, merges and splits also change the associations of this many keyposes before minpose_ */
+			std::vector<double> pdOctaveRatio_; /**< 7 values: if set, a landmark is detected independently at each octave predicted+D, D=-3..3, with PD times value D+3; the per-octave scale penalty is dropped (scaleLogWeight becomes a constant bonus) */
+			double pdAngleTau_ = 0; /**< >0: PD = pdAngleA exp(-theta/pdAngleTau) + pdAngleB, theta in degrees between the viewing ray and the landmark normal; PD is then unused */
+			double pdAngleA_ = 0;
+			double pdAngleB_ = 0;
+			double maxRelDepthSigma_ = 0; /**< >0: a landmark gets stereo factors in iSAM2 only once its associated measurements fix its position to this fraction of its depth; until then it rides on its birth pose and is weighted outside iSAM2 */
+			bool fullWindowAtEnd_ = true; /**< once the last pose is covered, sample data association over the whole trajectory instead of the sliding window */
+			size_t isamCacheSize_ = 0; /**< >0: keep the iSAM2 state of this many highest-weight hypotheses and hand it to components that are given one of them */
+			bool isamPersistentSharing_ = false; /**< share immutable BayesTree subtrees via ISAM2::fork() across components and isamCache_ */
+			bool isamWindowOrdering_ = false; /**< 3-group elimination ordering: landmarks (0), poses < minpose (1), active poses >= minpose (2) */
+			bool isamGroupImuWithPose_ = false; /**< with constrained ordering, place IMU velocity/bias keys in the same group as their keypose */
+			int isamNoRelinEveryN_ = 0; /**< >0: pass historical keys (< minpose_) in noRelinKeys except every N iterations */
+			int isamNoRelinMinPose_ = 0; /**< wait until minpose_ >= this before throttling relinearization (preserves early IMU/bias convergence) */
+			int daExtraEveryN_ = 1; /**< >1: apply daExtraKeyposes only every N iterations; active window otherwise */
+			bool birthDeathAfterGibbs_ = false; /**< run birth/death/merge/split after Gibbs sweeps, eliminating the mid-iteration iSAM2 solve */
+			double fastMetaTol_ = -1.0; /**< >=0: skip updateMetaStates recomputation when associations and positions moved <= tol (m) */
+			bool visitedReverseCmp_ = false; /**< compare visited_ BimapType keys from newest frame down to 0 (avoids scanning identical historical prefixes) */
+			size_t dumpDACandidates_ = 0; /**< >0: every this many iterations write the association candidates of component 0 to resultFolder/dacand.csv */
+			double scaleLogWeight_ = 20; /**< an association scores this much for a measurement at the predicted octave, and loses it per octave of difference */
+			size_t dumpDetections_ = 0; /**< >0: every this many iterations write, for the best component, which landmarks in each keypose's field of view are detected, to resultFolder/detections.csv */
+			size_t dumpIndeterminate_ = 0; /**< >0: write the factors around the variable of this many iSAM2 indeterminate-system exceptions to resultFolder/indet.txt */
+			size_t dumpStallTop_ = 0; /**< >0: at the end of run() write the trajectories of this many highest-weight hypotheses evaluated since coverage last advanced */
+			bool isamUnconstrainedOrdering_ = false; /**< plain COLAMD: drop iSAM2's default constraint that puts newly observed variables last */
+			bool eliminateLandmarksFirst_ = false; /**< constrain iSAM2 to eliminate landmarks before poses */
+			bool useRectifiedIntrinsics_ = false; /**< use the rectified camera matrix P1, not the raw calibration, for projection and unprojection */
+			bool fovFreezeOld_ = false; /**< with fovCacheTol: stop re-testing visibility from keyposes before minpose (changes results) */
 		} config;
 
 		/**
@@ -411,6 +468,22 @@ void print_map(const MapType & m)
 
 		void optimize(int ni);
 
+		struct TraceRow
+		{
+			double logweight = -std::numeric_limits<double>::infinity();
+			int max_detection_time = -1;
+			int frontier_k = -1, frontier_nZ = 0, frontier_n_assoc = 0, frontier_n_candidates_nonclutter = 0;
+			double frontier_stamp = 0;
+			gtsam::Pose3 frontier_pose;
+			int seeded = 0, ransac_inliers = 0;
+			double ransac_ms = 0, pose_jump_trans = 0, pose_jump_rot = 0;
+		};
+		std::vector<TraceRow> traceRows_;
+		std::ofstream trace_;
+		std::chrono::steady_clock::time_point startTime_;
+		int maxDetectionTime(const VectorGLMBComponent6D &c) const;
+		void writeTrace();
+
 		/**
 		 * Select nearest neighbor at the last included time step (maxpose_)
 		 * @param c the GLMB component
@@ -425,6 +498,749 @@ void print_map(const MapType & m)
 
 		void updateDescriptors(VectorGLMBComponent6D &c);
 		void perturbTraj(VectorGLMBComponent6D &c);
+
+		std::vector<double> imuT_; /**< imu: sample times (s) */
+		std::vector<Eigen::Vector3d> imuAcc_, imuGyro_;
+		std::shared_ptr<gtsam::PreintegrationCombinedParams> imuParams_;
+		gtsam::imuBias::ConstantBias imuBias0_; /**< prior mean and preintegration point: zero accel bias, static mean gyro */
+		static gtsam::Key velKey(int k) { return gtsam::Symbol('v', k); }
+		static gtsam::Key biasKey(int k) { return gtsam::Symbol('b', k); }
+		static bool isNavKey(gtsam::Key key) { return gtsam::Symbol(key).chr() != 0; }
+
+		/** read mav0/imu0, take gravity and gyro bias from the first imuInitTime seconds; the world frame is the first camera frame */
+		void loadImu()
+		{
+			std::ifstream f(config.eurocFolder_ + "/mav0/imu0/data.csv");
+			std::string line;
+			while (std::getline(f, line))
+			{
+				if (line.empty() || line[0] == '#')
+					continue;
+				std::replace(line.begin(), line.end(), ',', ' ');
+				std::istringstream ss(line);
+				long long t;
+				Eigen::Vector3d w, a;
+				ss >> t >> w[0] >> w[1] >> w[2] >> a[0] >> a[1] >> a[2];
+				imuT_.push_back(t / 1e9);
+				imuGyro_.push_back(w);
+				imuAcc_.push_back(a);
+			}
+			Eigen::Vector3d am = Eigen::Vector3d::Zero(), wm = Eigen::Vector3d::Zero();
+			int n = 0;
+			for (size_t i = 0; i < imuT_.size(); i++)
+				if (imuT_[i] >= vTimestampsCam[0] && imuT_[i] < vTimestampsCam[0] + config.imuInitTime_)
+				{
+					am += imuAcc_[i];
+					wm += imuGyro_[i];
+					n++;
+				}
+			if (n == 0)
+			{
+				std::cerr << "no IMU samples in the first imuInitTime seconds\n";
+				exit(1);
+			}
+			am /= n;
+			wm /= n;
+			gtsam::Pose3 camImu = config.base_link_to_cam0_se3.inverse(); // base_link is the IMU frame
+			imuParams_ = gtsam::PreintegrationCombinedParams::MakeSharedU(9.81);
+			imuParams_->n_gravity = -(camImu.rotation() * am).normalized() * 9.81; // at rest the accelerometer reads -gravity
+			imuParams_->body_P_sensor = camImu;
+			const auto &q = config.imuNoise_;
+			imuParams_->gyroscopeCovariance = gtsam::I_3x3 * q[0] * q[0];
+			imuParams_->accelerometerCovariance = gtsam::I_3x3 * q[1] * q[1];
+			imuParams_->biasOmegaCovariance = gtsam::I_3x3 * q[2] * q[2];
+			imuParams_->biasAccCovariance = gtsam::I_3x3 * q[3] * q[3];
+			imuParams_->integrationCovariance = gtsam::I_3x3 * 1e-8;
+			imuBias0_ = gtsam::imuBias::ConstantBias(gtsam::Vector3::Zero(), wm);
+			std::cout << "imu: " << imuT_.size() << " samples, gravity " << imuParams_->n_gravity.transpose() << " gyro bias " << wm.transpose() << "\n";
+		}
+
+		/** add the IMU from time t to tb to pim, zero-order hold */
+		/** ns>0: add simulated IMU noise (imuNoise scaled by ns); drift holds the bias random walk (acc, gyro) */
+		void imuIntegrate(gtsam::PreintegratedCombinedMeasurements &pim, double t, double tb, double ns = 0, gtsam::Vector6 *drift = nullptr, int th = 0)
+		{
+			size_t i = std::max<size_t>(std::upper_bound(imuT_.begin(), imuT_.end(), t) - imuT_.begin(), 1);
+			for (; t < tb; i++)
+			{
+				double tn = i < imuT_.size() ? std::min(imuT_[i], tb) : tb;
+				if (tn > t)
+				{
+					const double dt = tn - t;
+					gtsam::Vector3 a = imuAcc_[i - 1], w = imuGyro_[i - 1];
+					if (ns > 0)
+					{
+						const auto &q = config.imuNoise_;
+						auto g = [&] { return gaussianGenerators_[th](randomGenerators_[th]); };
+						for (int j = 0; j < 3; j++)
+						{
+							(*drift)[j] += g() * ns * q[3] * std::sqrt(dt);
+							(*drift)[3 + j] += g() * ns * q[2] * std::sqrt(dt);
+							a[j] += (*drift)[j] + g() * ns * q[1] / std::sqrt(dt);
+							w[j] += (*drift)[3 + j] + g() * ns * q[0] / std::sqrt(dt);
+						}
+					}
+					pim.integrateMeasurement(a, w, dt);
+				}
+				t = tn;
+			}
+		}
+
+		/** preintegrated IMU from the stamp of keypose a to that of keypose b */
+		gtsam::NonlinearFactor::shared_ptr imuFactor(VectorGLMBComponent6D &c, int a, int b)
+		{
+			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, imuBias0_);
+			imuIntegrate(pim, c.poses_[a].stamp, c.poses_[b].stamp);
+			return std::make_shared<gtsam::CombinedImuFactor>(a, velKey(a), b, velKey(b), biasKey(a), biasKey(b), pim);
+		}
+
+		/** imu: velocity and bias priors at frame 0 */
+		void addImuPriors(VectorGLMBComponent6D &c)
+		{
+			if (!config.imu_)
+				return;
+			const auto &s = config.imuPriorSigmas_;
+			c.new_edges.addPrior<gtsam::Vector3>(velKey(0), gtsam::Vector3::Zero(), gtsam::noiseModel::Isotropic::Sigma(3, s[0]));
+			c.new_edges.addPrior(biasKey(0), imuBias0_, gtsam::noiseModel::Diagonal::Sigmas((gtsam::Vector6() << s[1], s[1], s[1], s[2], s[2], s[2]).finished()));
+			c.new_nodes.insert(velKey(0), gtsam::Vector3(gtsam::Vector3::Zero()));
+			c.new_nodes.insert(biasKey(0), imuBias0_);
+		}
+
+		/** imu: one factor between each pair of consecutive keyposes up to max_detection_time, replacing those whose pair changed */
+		void updateImuGraph(VectorGLMBComponent6D &c, int max_detection_time)
+		{
+			std::vector<int> K;
+			for (int k = 0; k <= max_detection_time; k++)
+				if (c.poses_[k].isKeypose)
+					K.push_back(k);
+			std::set<std::pair<int, int>> want;
+			for (size_t i = 1; i < K.size(); i++)
+				want.insert({K[i - 1], K[i]});
+			for (auto &e : c.imu_indices.read().left)
+				if (!want.count(e.first))
+					c.removed_edges.push_back(e.second);
+			for (auto &p : want)
+				if (c.imu_indices.read().left.find(p) == c.imu_indices.read().left.end())
+					c.new_edges.push_back(imuFactor(c, p.first, p.second));
+			const auto &curEst = c.current_estimate.read();
+			for (size_t i = 1; i < K.size(); i++)
+			{
+				int k = K[i], kp = K[i - 1];
+				if (!curEst.exists(velKey(k)))
+				{
+					auto pred = c.imuVelPred.find(k);
+					gtsam::Vector3 v = pred != c.imuVelPred.end() ? pred->second
+						: gtsam::Vector3((c.poses_[k].pose.translation() - c.poses_[kp].pose.translation()) / (c.poses_[k].stamp - c.poses_[kp].stamp));
+					c.new_nodes.insert(velKey(k), v);
+				}
+				if (!curEst.exists(biasKey(k)))
+					c.new_nodes.insert(biasKey(k), curEst.exists(biasKey(kp)) ? curEst.at<gtsam::imuBias::ConstantBias>(biasKey(kp)) : imuBias0_);
+			}
+		}
+
+		/** dumpIndeterminate: describe the variable named by an indeterminate-system exception and every factor on it */
+		void dumpIndeterminate(VectorGLMBComponent6D &c, const std::exception &e)
+		{
+			auto ie = dynamic_cast<const gtsam::IndeterminantLinearSystemException *>(&e);
+			if (!ie || config.dumpIndeterminate_ == 0)
+				return;
+			#pragma omp critical(dumpIndet)
+			if (indetDumped_ < config.dumpIndeterminate_)
+			{
+				indetDumped_++;
+				std::ofstream f(config.resultFolder + "/indet.txt", std::ios::app);
+				f << std::setprecision(6);
+				gtsam::Key key = ie->nearbyVariable();
+				const auto &lin = c.isam->getLinearizationPoint();
+				const auto &factors = c.isam->getFactorsUnsafe();
+				std::map<gtsam::Key, std::pair<int, int>> count; // per variable: stereo factors, other factors
+				for (const auto &fac : factors)
+					if (fac)
+						for (gtsam::Key q : fac->keys())
+							(std::dynamic_pointer_cast<StereoMeasurementEdge>(fac) ? count[q].first : count[q].second)++;
+				f << "iteration " << iteration_ << " window " << minpose_ << " " << maxpose_ << " key " << key << " numPoses " << c.poses_.size()
+				  << " inLin " << lin.exists(key) << " stereo " << count[key].first << " other " << count[key].second
+				  << " newEdges " << c.new_edges.size() << " removed " << c.removed_edges.size() << "\n";
+				bool isLm = key >= c.poses_.size();
+				if (isNavKey(key))
+					f << "  nav " << gtsam::Symbol(key).chr() << " " << gtsam::Symbol(key).index() << "\n";
+				else if (lin.exists(key))
+					f << "  value " << (isLm ? lin.at<gtsam::Point3>(key).transpose() : lin.at<gtsam::Pose3>(key).translation().transpose()) << "\n";
+				for (const auto &fac : factors)
+				{
+					if (!fac || std::find(fac->keys().begin(), fac->keys().end(), key) == fac->keys().end())
+						continue;
+					auto st = std::dynamic_pointer_cast<StereoMeasurementEdge>(fac);
+					if (!st)
+					{
+						f << "  other keys";
+						for (gtsam::Key q : fac->keys())
+							f << " " << q;
+						f << "\n";
+						continue;
+					}
+					gtsam::Key k = st->keys()[0], l = st->keys()[1];
+					f << "  stereo pose " << k << " lm " << l << " z " << st->measured().uL() << " " << st->measured().uR() << " " << st->measured().v()
+					  << " poseFactors " << count[k].first << "+" << count[k].second << " lmFactors " << count[l].first;
+					if (lin.exists(k) && lin.exists(l))
+						f << " pCam " << lin.at<gtsam::Pose3>(k).transformTo(lin.at<gtsam::Point3>(l)).transpose() << " err " << st->error(lin);
+					// state before this update: what the sampler used (poses_/landmarks_) and the last iSAM2 estimate
+					const auto &lm = c.landmarks_[l - c.landmarks_[0].id];
+					bool isNew = false;
+					for (const auto &ne : c.new_edges)
+						isNew |= ne == fac;
+					f << " newEdge " << isNew << " newLm " << c.new_nodes.exists(l) << " newPose " << c.new_nodes.exists(k) << " birth " << lm.birthTime_
+					  << " zSampler " << c.poses_[k].pose.transformTo(lm.position).z();
+					if (c.current_estimate.read().exists(k) && c.current_estimate.read().exists(l))
+						f << " zPrevEst " << c.current_estimate.read().at<gtsam::Pose3>(k).transformTo(c.current_estimate.read().at<gtsam::Point3>(l)).z();
+					f << "\n";
+				}
+			}
+		}
+
+		/** with dogleg the estimate must use iSAM2's trust-region step; calculateBestEstimate always takes the full Gauss-Newton step */
+		gtsam::Values isamEstimate(VectorGLMBComponent6D &c)
+		{
+			return config.isamDogleg_ > 0 ? c.isam->calculateEstimate() : c.isam->calculateBestEstimate();
+		}
+
+		/** information on a landmark's position from its associated stereo measurements, poses held fixed; minDepth is its smallest depth in those cameras */
+		Eigen::Matrix3d landmarkInfo(VectorGLMBComponent6D &c, const OrbslamMapPoint &lm, double &minDepth)
+		{
+			Eigen::Matrix3d info = Eigen::Matrix3d::Zero();
+			minDepth = std::numeric_limits<double>::infinity();
+			for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+			{
+				int k = *kIt;
+				gtsam::Matrix36 Hpose;
+				gtsam::Matrix3 J;
+				try
+				{
+					gtsam::StereoCamera(c.poses_[k].pose, config.cam_params).project2(lm.position, Hpose, J);
+				}
+				catch (const gtsam::StereoCheiralityException &)
+				{
+					continue;
+				}
+				for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
+					info += stereoInfoScale(measOctave(c.poses_[k], r.first->second)) * (J.transpose() * config.stereoInfo_ * J);
+				minDepth = std::min(minDepth, c.poses_[k].pose.transformTo(lm.position).z());
+			}
+			return info;
+		}
+
+		double pdFor(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			Eigen::Vector3d ray = (lm.position - pose.pose.translation()).normalized();
+			double deg = std::acos(std::clamp(ray.dot(lm.normalVector), -1.0, 1.0)) * 180.0 / M_PI;
+			return config.pdAngleA_ * std::exp(-deg / config.pdAngleTau_) + config.pdAngleB_;
+		}
+		/** pdOctaveRatio: a landmark is detected independently at each octave within +-3 of its predicted one */
+		bool multiOctave() const { return !config.pdOctaveRatio_.empty(); }
+		double descScale(int octaveDiff) const { return config.descOctaveScale_.empty() ? 1.0 : config.descOctaveScale_[std::min(std::abs(octaveDiff), 3)]; }
+
+		/** scaleDescriptors: level-0 distance bin of a detection at this octave and distance */
+		int scaleBin(const OrbslamPose &pose, double dist, int octave) const
+		{
+			return (int)std::lround(std::log(dist * pose.mvScaleFactors[octave]) / pose.mfLogScaleFactor);
+		}
+
+		/** scaleDescriptors: the landmark's only bin is its birth detection */
+		void resetScaleDesc(OrbslamMapPoint &lm) const
+		{
+			auto &pose = *lm.birthPose;
+			int nl = pose.matches_left_to_right[lm.birthMatch].queryIdx;
+			lm.scaleDesc.assign(1, {scaleBin(pose, pose.point_camera_frame[lm.birthMatch].norm(), pose.keypoints_left[nl].octave), pose.descriptors_left[nl]});
+		}
+
+		/** descriptor log likelihood of measurement nz for lm; gate: -inf past the cutoff (candidate selection) */
+		double descLogLik(const OrbslamPose &pose, int nz, OrbslamMapPoint &lm, int scalediff, bool gate) const
+		{
+			int nl = pose.matches_left_to_right[nz].queryIdx;
+			auto &dl = pose.descriptors_left[nl];
+			auto &dr = pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx];
+			if (!config.scaleDescriptors_ || lm.scaleDesc.empty())
+				return lm.descriptor.likelihood(dl, dr, descScale(scalediff), gate || config.descOctaveScale_.empty());
+			int bin = scaleBin(pose, (lm.position - pose.pose.translation()).norm(), pose.keypoints_left[nl].octave);
+			const std::pair<int, ORBDescriptor> *best = &lm.scaleDesc[0];
+			for (auto &s : lm.scaleDesc)
+				if (std::abs(s.first - bin) < std::abs(best->first - bin))
+					best = &s;
+			int dS = std::min(std::abs(best->first - bin), 3);
+			double d = ORBDescriptor::distance(best->second, dl) + ORBDescriptor::distance(best->second, dr);
+			double ll = config.descScaleCost_[2 * dS] + config.descScaleCost_[2 * dS + 1] * ORBDescriptor::logWeightPerBit * d;
+			if (gate && ll < 200 * ORBDescriptor::logWeightPerBit)
+				return -std::numeric_limits<double>::infinity();
+			return ll;
+		}
+		/** PD is per FoV entry (fov_pd, sumLogMiss_) */
+		bool pdPerEntry() const { return config.pdAngleTau_ > 0 || multiOctave(); }
+		double basePD(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			return config.pdAngleTau_ > 0 ? pdFor(pose, lm) : config.PD_;
+		}
+		// PD at octave predicted + D; an association that drifted beyond +-3 keeps the +-3 value
+		double slotPD(double base, int D) const
+		{
+			return base * config.pdOctaveRatio_[std::clamp(D, -3, 3) + 3];
+		}
+		// log(PD), log(1-PD), log(PD/(1-PD)) of slot D at base PD_, the only base unless pdAngleTau
+		struct SlotLog
+		{
+			double pd, miss, odds;
+		};
+		std::array<SlotLog, 7> slotLog_{};
+		double logSlotPD(double base, int D) const
+		{
+			return base == config.PD_ ? slotLog_[std::clamp(D, -3, 3) + 3].pd : std::log(slotPD(base, D));
+		}
+		double logMissSlotPD(double base, int D) const
+		{
+			return base == config.PD_ ? slotLog_[std::clamp(D, -3, 3) + 3].miss : std::log(1 - slotPD(base, D));
+		}
+		double logOddsSlotPD(double base, int D) const
+		{
+			if (base == config.PD_)
+				return slotLog_[std::clamp(D, -3, 3) + 3].odds;
+			double pd = slotPD(base, D);
+			return std::log(pd / (1 - pd));
+		}
+		// sum of log(1-PD) over the octaves a landmark predicted at octave s can be detected at
+		double frameLogMiss(const OrbslamPose &pose, double base, int s) const
+		{
+			double m = 0;
+			for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
+				m += logMissSlotPD(base, o - s);
+			return m;
+		}
+		int measOctave(const OrbslamPose &pose, int nz) const
+		{
+			return pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
+		}
+		/** stereoSigmaOctaveScale: stereo noise of a measurement, its information scale and its log-det change relative to octave 0 */
+		const gtsam::noiseModel::Robust::shared_ptr &stereoNoise(const OrbslamPose &pose, int nz) const { return config.stereoNoiseOct_[measOctave(pose, nz)]; }
+		double stereoInfoScale(int octave) const { return std::pow(config.stereoSigmaOctaveScale_, -2 * octave); }
+		double stereoOctaveLogDet(int octave) const { return -6 * octave * std::log(config.stereoSigmaOctaveScale_); }
+		int geomScale(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			double dist = (lm.position - pose.pose.translation()).norm();
+			return std::clamp(int(std::ceil(std::log(lm.mfScaleRefDistance / dist) / pose.mfLogScaleFactor)), 0, pose.mnScaleLevels - 1);
+		}
+		// log(PD/(1-PD)) of a detection of lm in pose at octave
+		double detLogOdds(const OrbslamPose &pose, const OrbslamMapPoint &lm, int octave) const
+		{
+			double pd = basePD(pose, lm);
+			if (multiOctave())
+				return logOddsSlotPD(pd, octave - geomScale(pose, lm));
+			return std::log(pd / (1 - pd));
+		}
+		double fovPD(const OrbslamPose &pose, int fovIdx) const
+		{
+			return config.pdAngleTau_ > 0 ? pose.fov_pd[fovIdx] : config.PD_;
+		}
+		// sum of log(1-PD) over the keyposes that have lm in their FoV
+		double lmLogMiss(const OrbslamMapPoint &lm) const
+		{
+			if (visHMM())
+				return lm.visLogMiss_;
+			return pdPerEntry() ? lm.sumLogMiss_ : lm.numFoV_ * std::log(1 - config.PD_);
+		}
+		// same, leaving out pose
+		double lmLogMissExcept(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			if (multiOctave())
+				return lm.sumLogMiss_ - frameLogMiss(pose, basePD(pose, lm), geomScale(pose, lm));
+			return config.pdAngleTau_ > 0 ? lm.sumLogMiss_ - std::log(1 - pdFor(pose, lm)) : (lm.numFoV_ - 1) * std::log(1 - config.PD_);
+		}
+		// call after pushing the entry's predicted scale
+		void addToFoV(OrbslamPose &pose, OrbslamMapPoint &lm)
+		{
+			if (!pdPerEntry())
+				return;
+			double pd = basePD(pose, lm);
+			pose.fov_pd.push_back(pd);
+			lm.sumLogMiss_ += multiOctave() ? frameLogMiss(pose, pd, pose.predicted_scales.back()) : std::log(1 - pd);
+		}
+
+		// visHMM: a landmark is visible or occluded at each keypose of its FoV track (keyposes with it in fov_, in order),
+		// a Markov chain with per-keypose-step transitions; octave slots are detected independently given the state
+		bool visHMM() const { return !config.visHMM_.empty(); }
+		/** visHMM lookup tables, built once: everything below works in the probability domain without per-entry log/exp */
+		struct VisTables
+		{
+			int L = 0;						 // octave levels
+			std::vector<double> cosEdges;	 // cos of visPDAngles, descending
+			std::vector<double> pdV, oddsV;	 // [abin * 7 + D + 3]: visible slot PD and PD / (1 - PD)
+			std::vector<double> missV, missO; // [abin * L + s], [s]: P(no slot detected) given visible / occluded, slots s-3..s+3 within 0..L-1
+			double oddsO = 0;
+			std::vector<double> lamPow; // (a - b)^(dk / keypose_skip), dk frames (frontier frames are all keyposes, so steps can be fractional)
+		} vis_;
+		std::once_flag visOnce_;
+		void visBuildTables(int L, int maxFrames)
+		{
+			const double a = config.visHMM_[0], b = config.visHMM_[1], eps = config.visHMM_[2];
+			const int nb = config.visPD_.empty() ? 1 : config.visPDAngles_.size() + 1;
+			vis_.L = L;
+			for (double e : config.visPDAngles_)
+				vis_.cosEdges.push_back(std::cos(e * M_PI / 180.0));
+			vis_.pdV.resize(nb * 7);
+			vis_.oddsV.resize(nb * 7);
+			for (int i = 0; i < nb * 7; i++)
+			{
+				vis_.pdV[i] = config.visPD_.empty() ? 0 : config.visPD_[i];
+				vis_.oddsV[i] = vis_.pdV[i] / (1 - vis_.pdV[i]);
+			}
+			vis_.missV.assign(nb * L, 1);
+			vis_.missO.assign(L, 1);
+			for (int s = 0; s < L; s++)
+				for (int o = std::max(0, s - 3); o <= std::min(L - 1, s + 3); o++)
+				{
+					vis_.missO[s] *= 1 - eps;
+					for (int ab = 0; ab < nb; ab++)
+						vis_.missV[ab * L + s] *= 1 - vis_.pdV[ab * 7 + o - s + 3];
+				}
+			vis_.oddsO = eps / (1 - eps);
+			vis_.lamPow.resize(maxFrames + 1);
+			for (int dk = 0; dk <= maxFrames; dk++)
+				vis_.lamPow[dk] = std::pow(a - b, double(dk) / config.keypose_skip);
+		}
+		int visAngleBin(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			if (config.visPD_.empty())
+				return 0;
+			Eigen::Vector3d d = lm.position - pose.pose.translation();
+			double cosv = d.dot(lm.normalVector) / d.norm();
+			int i = 0;
+			while (i < (int)vis_.cosEdges.size() && cosv < vis_.cosEdges[i])
+				i++;
+			return i;
+		}
+		/** visible slot PD at octave offset D (clamped to +-3) */
+		double visSlotPD(const OrbslamPose &pose, int fovIdx, int abin, int D) const
+		{
+			D = std::clamp(D, -3, 3);
+			return config.visPD_.empty() ? slotPD(pose.fov_pd[fovIdx], D) : vis_.pdV[abin * 7 + D + 3];
+		}
+		double visMissV(const OrbslamPose &pose, int fovIdx, int abin, int s) const
+		{
+			if (!config.visPD_.empty())
+				return vis_.missV[abin * vis_.L + s];
+			double m = 1;
+			for (int o = std::max(0, s - 3); o <= std::min(vis_.L - 1, s + 3); o++)
+				m *= 1 - slotPD(pose.fov_pd[fovIdx], o - s);
+			return m;
+		}
+		/** P(visible at k+dk | visible at k) and P(visible at k+dk | occluded at k), dk frames */
+		std::pair<double, double> visTrans(int dk) const
+		{
+			const double a = config.visHMM_[0], b = config.visHMM_[1], pi = b / (1 - a + b);
+			const double lam = dk < (int)vis_.lamPow.size() ? vis_.lamPow[dk] : std::pow(a - b, double(dk) / config.keypose_skip);
+			return {pi + (1 - pi) * lam, pi * (1 - lam)};
+		}
+		/** emission probabilities of FoV entry fovIdx of pose k given visible (ev) and occluded (eo); with allMiss every slot is a miss */
+		void visEmission(const VectorGLMBComponent6D &c, int k, int fovIdx, int abin, bool allMiss, double &ev, double &eo) const
+		{
+			auto &pose = c.poses_[k];
+			const int s = pose.predicted_scales[fovIdx];
+			ev = visMissV(pose, fovIdx, abin, s);
+			eo = vis_.missO[s];
+			if (allMiss)
+				return;
+			for (auto r = c.DA_bimap_[k].right.equal_range(pose.fov_[fovIdx]); r.first != r.second; ++r.first)
+			{
+				const int D = measOctave(pose, r.first->second) - s;
+				const double pd = visSlotPD(pose, fovIdx, abin, D);
+				// a detection outside the +-3 slots (predicted scale moved) adds its PD without removing a miss
+				ev *= std::abs(D) <= 3 ? pd / (1 - pd) : pd;
+				eo *= std::abs(D) <= 3 ? vis_.oddsO : config.visHMM_[2];
+			}
+		}
+		/** association log-odds of a single detection of fov entry fovIdx at octave o against none, given the rest of the track (fov_rho) */
+		double visSlotLogOdds(const OrbslamPose &pose, int fovIdx, int o) const
+		{
+			const int s = pose.predicted_scales[fovIdx], abin = pose.fov_abin[fovIdx];
+			const double rho = pose.fov_rho[fovIdx], pd = visSlotPD(pose, fovIdx, abin, o - s);
+			const double mV = rho * visMissV(pose, fovIdx, abin, s), mO = (1 - rho) * vis_.missO[s];
+			return std::log((mV * pd / (1 - pd) + mO * vis_.oddsO) / (mV + mO));
+		}
+		/** landmark track log-likelihoods (visLogLik_, visLogMiss_); with wmin >= 0 also fov_rho, fov_abin of poses wmin..maxpose_-1 */
+		void visPass(VectorGLMBComponent6D &c, int wmin);
+		/** maxRelDepthSigma: true while lm is associated but kept out of iSAM2 */
+		bool lmGated(const VectorGLMBComponent6D &c, const OrbslamMapPoint &lm) const
+		{
+			if (config.maxRelDepthSigma_ <= 0 || lm.numDetections_ == 0)
+				return false;
+			size_t i = lm.id - c.landmarks_[0].id;
+			return i >= c.lmInGraph.size() || !c.lmInGraph[i];
+		}
+		/** unassociated and born outside the window: not a FoV candidate (fovCandidates), so nothing reads its position, normal or descriptors */
+		bool idleBirth(const VectorGLMBComponent6D &c, const OrbslamMapPoint &lm) const
+		{
+			return lm.numDetections_ == 0 && (lm.birthTime_ > c.poses_[maxpose_ - 1].stamp || lm.birthTime_ < c.poses_[minpose_].stamp);
+		}
+
+		/** maxRelDepthSigma: admit landmarks whose position is determined, and drop admitted ones the optimiser has moved to where it is not (twice the threshold, to avoid flipping) */
+		void updateLmGate(VectorGLMBComponent6D &c)
+		{
+			c.lmInGraph.resize(c.landmarks_.size(), 0);
+			const int id0 = c.landmarks_[0].id;
+			c.landmark_edge_indices.forEach([&](int, int, int lmid, int) {
+				c.lmInGraph[lmid - id0] = 1;
+			});
+			for (auto &lm : c.landmarks_)
+			{
+				char &in = c.lmInGraph[lm.id - id0];
+				if (lm.numDetections_ == 0)
+				{
+					in = 0;
+					continue;
+				}
+				double minDepth;
+				Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(landmarkInfo(c, lm, minDepth), Eigen::EigenvaluesOnly);
+				double minInfo = eig.eigenvalues()[0];
+				bool was = in;
+				in = minInfo > 0 && 1 / std::sqrt(minInfo) < (in ? 2 : 1) * config.maxRelDepthSigma_ * minDepth;
+				if (was && !in)
+					lmDemoted_++;
+			}
+		}
+
+		/** empty the iSAM2 of c but keep its data association, so the next updateGraph adds every factor and value again */
+		void resetIsam(VectorGLMBComponent6D &c)
+		{
+			c.isam = std::make_shared<gtsam::ISAM2>(config.isam2_parameters);
+			c.landmark_edge_indices.clear();
+			c.removed_edges.clear();
+			c.odometry_indices.reset(VectorGLMBComponent6D::OdometryIndexMap{});
+			c.imu_indices.reset(VectorGLMBComponent6D::ImuIndexMap{});
+			for (auto &pose : c.poses_)
+				for (auto &z : pose.Z_)
+					z.reset();
+			c.new_edges.resize(0);
+			c.new_nodes.clear();
+			c.new_edges.addPrior(0, c.initial_pose, config.odom_noise);
+			c.new_nodes.insert(0, c.initial_pose);
+			addImuPriors(c);
+			c.isam_result = isamUpdate(c);
+			c.current_estimate.reset(c.new_nodes);
+		}
+
+		/** iSAM2 and its factor-index bookkeeping for one hypothesis */
+		struct IsamState
+		{
+			double weight;
+			std::shared_ptr<gtsam::ISAM2> isam;
+			gtsam::CowPtr<gtsam::Values> estimate;
+			gtsam::CowPtr<VectorGLMBComponent6D::OdometryIndexMap> odometry_indices;
+			LandmarkEdgeIndex landmark_edge_indices;
+			gtsam::CowPtr<VectorGLMBComponent6D::ImuIndexMap> imu_indices;
+		};
+
+		/** make the iSAM2 of c match the hypothesis it was just given; heldHash is the daHash c had before */
+		void syncIsamOnResample(VectorGLMBComponent6D &c, uint64_t heldHash,
+								const std::unordered_map<uint64_t, IsamState> *prevActive = nullptr)
+		{
+			uint64_t hash = daHash(c.DA_bimap_);
+			if (hash == heldHash)
+			{
+				resampleHeld_++;
+				return;
+			}
+			auto restoreState = [&](const IsamState &st) {
+				c.isam = config.isamPersistentSharing_
+							 ? st.isam->fork()
+							 : std::make_shared<gtsam::ISAM2>(*st.isam);
+				c.current_estimate = st.estimate;
+				c.odometry_indices = st.odometry_indices;
+				c.imu_indices = st.imu_indices;
+				c.landmark_edge_indices = st.landmark_edge_indices;
+				c.removed_edges.clear();
+				// updateGraph looks the factors up again through landmark_edge_indices
+				for (auto &pose : c.poses_)
+					for (auto &z : pose.Z_)
+						z.reset();
+			};
+			auto cached = isamCache_.find(hash);
+			if (cached != isamCache_.end())
+			{
+				resampleCached_++;
+				restoreState(cached->second);
+			}
+			else if (prevActive)
+			{
+				auto sib = prevActive->find(hash);
+				if (sib != prevActive->end())
+				{
+					resampleSibling_++;
+					restoreState(sib->second);
+				}
+				else if (config.rebuildIsamOnResample_)
+				{
+					resampleRebuilt_++;
+					resetIsam(c);
+				}
+				else
+					resampleStale_++;
+			}
+			else if (config.rebuildIsamOnResample_)
+			{
+				resampleRebuilt_++;
+				resetIsam(c);
+			}
+			else
+				resampleStale_++;
+		}
+
+		/** count (unique cliques, total logical cliques) across active components and isamCache_ */
+		std::pair<size_t, size_t> cliqueSharingStats() const
+		{
+			std::unordered_set<const gtsam::ISAM2Clique *> uniquePtrs;
+			size_t total = 0;
+			auto walk = [&](const std::shared_ptr<gtsam::ISAM2> &isam) {
+				if (!isam)
+					return;
+				std::vector<gtsam::ISAM2::sharedClique> stack(isam->roots().begin(), isam->roots().end());
+				while (!stack.empty())
+				{
+					auto cl = stack.back();
+					stack.pop_back();
+					if (!cl)
+						continue;
+					total++;
+					uniquePtrs.insert(cl.get());
+					stack.insert(stack.end(), cl->children.begin(), cl->children.end());
+				}
+			};
+			for (const auto &c : components_)
+				walk(c.isam);
+			for (const auto &kv : isamCache_)
+				walk(kv.second.isam);
+			return {uniquePtrs.size(), total};
+		}
+
+		/** isam update with the pending edges and nodes of c */
+		gtsam::ISAM2Result isamUpdate(VectorGLMBComponent6D &c)
+		{
+			gtsam::ISAM2UpdateParams params;
+			params.removeFactorIndices = c.removed_edges;
+			const auto &index = c.isam->getVariableIndex();
+
+			if (config.isamUnconstrainedOrdering_)
+			{
+				params.constrainedKeys = gtsam::FastMap<gtsam::Key, int>();
+			}
+			else if (config.eliminateLandmarksFirst_ || config.isamWindowOrdering_)
+			{
+				// poses go last in the elimination order, so a pose seen with many landmarks does not fill in a dense block over them
+				// only variables that still have factors after this update may be constrained
+				const size_t nPoses = c.poses_.size();
+				std::vector<int> numFactors(nPoses, 0);
+				std::vector<int> numVelFactors, numBiasFactors;
+				const bool groupImu = config.isamGroupImuWithPose_ && config.imu_;
+				if (groupImu)
+				{
+					numVelFactors.assign(nPoses, 0);
+					numBiasFactors.assign(nPoses, 0);
+				}
+				for (size_t k = 0; k < nPoses; k++)
+				{
+					auto it = index.find(k);
+					if (it != index.end())
+						numFactors[k] = it->second.size();
+					if (groupImu)
+					{
+						auto iv = index.find(velKey(k));
+						if (iv != index.end())
+							numVelFactors[k] = iv->second.size();
+						auto ib = index.find(biasKey(k));
+						if (ib != index.end())
+							numBiasFactors[k] = ib->second.size();
+					}
+				}
+				auto adjustKey = [&](gtsam::Key key, int delta) {
+					if (key < nPoses)
+						numFactors[key] += delta;
+					else if (groupImu && isNavKey(key))
+					{
+						gtsam::Symbol sym(key);
+						size_t idx = sym.index();
+						if (idx < nPoses)
+						{
+							if (sym.chr() == 'v')
+								numVelFactors[idx] += delta;
+							else if (sym.chr() == 'b')
+								numBiasFactors[idx] += delta;
+						}
+					}
+				};
+				const auto &factors = c.isam->getFactorsUnsafe();
+				for (auto i : c.removed_edges)
+					for (auto key : factors[i]->keys())
+						adjustKey(key, -1);
+				for (auto &f : c.new_edges)
+					for (auto key : f->keys())
+						adjustKey(key, +1);
+				gtsam::FastMap<gtsam::Key, int> groups;
+				for (size_t k = 0; k < nPoses; k++)
+				{
+					int g = (config.isamWindowOrdering_ && (int)k >= minpose_) ? 2 : 1;
+					if (numFactors[k] > 0)
+						groups[k] = g;
+					if (groupImu)
+					{
+						if (numVelFactors[k] > 0)
+							groups[velKey(k)] = g;
+						if (numBiasFactors[k] > 0)
+							groups[biasKey(k)] = g;
+					}
+				}
+				params.constrainedKeys = std::move(groups);
+			}
+
+			if (config.isamNoRelinMinPose_ > 0 && minpose_ < config.isamNoRelinMinPose_)
+			{
+				if (config.isam2_parameters.relinearizeSkip > 1)
+					params.force_relinearize = true;
+			}
+			else if (config.isamNoRelinEveryN_ > 0 && minpose_ > 0)
+			{
+				bool allowFullRelin = (iteration_ % config.isamNoRelinEveryN_ == 0) || (daMinpose_ < minpose_);
+				if (allowFullRelin)
+				{
+					if (config.isam2_parameters.relinearizeSkip > 1)
+						params.force_relinearize = true;
+				}
+				else
+				{
+					gtsam::FastList<gtsam::Key> noRelin;
+					for (int k = 0; k < minpose_ && k < (int)c.poses_.size(); k++)
+					{
+						if (index.find(k) != index.end())
+							noRelin.push_back(k);
+						if (config.imu_)
+						{
+							if (index.find(velKey(k)) != index.end())
+								noRelin.push_back(velKey(k));
+							if (index.find(biasKey(k)) != index.end())
+								noRelin.push_back(biasKey(k));
+						}
+					}
+					const double maxStamp = c.poses_[maxpose_ - 1].stamp;
+					for (const auto &lm : c.landmarks_)
+					{
+						if (lm.birthTime_ > maxStamp)
+							break;
+						if (lm.numDetections_ > 0 && !lm.is_detected.empty() && *lm.is_detected.rbegin() < minpose_)
+							if (index.find(lm.id) != index.end())
+								noRelin.push_back(lm.id);
+					}
+					if (!noRelin.empty())
+						params.noRelinKeys = std::move(noRelin);
+				}
+			}
+
+			return c.isam->update(c.new_edges, c.new_nodes, params);
+		}
+
 		/**
 		 * Computes the stereo matches in the orb measurements stored in c
 		 * @param pose an orbslam pose with keypoints and descriptors
@@ -462,6 +1278,9 @@ void print_map(const MapType & m)
 		 * @param c the GLMB component
 		 */
 		void updateFoV(VectorGLMBComponent6D &c);
+		void updateFoVFull(VectorGLMBComponent6D &c);
+		void updateFoVCached(VectorGLMBComponent6D &c);
+		int associatedScale(VectorGLMBComponent6D &c, int k, int lm);
 
 		/**
 		 * update descriptor and viewing angle according to associations
@@ -505,6 +1324,68 @@ void print_map(const MapType & m)
 		 * @param c the GLMB component
 		 */
 		double mergeLM(VectorGLMBComponent6D &c);
+		double splitLM(VectorGLMBComponent6D &c);
+		/** see Config::mergeMHTries_ */
+		void mergeMH(VectorGLMBComponent6D &c);
+		bool tryMergeMH(VectorGLMBComponent6D &c, OrbslamMapPoint *src, OrbslamMapPoint *dst);
+		/** IRLS refit of lm.position with poses fixed */
+		void refitPosition(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
+
+		/** merge two landmarks holding a twin pair: measurements of one keypose at different octaves within 3 px whose descriptors are within mergeTwinMaxBits */
+		double mergeTwins(VectorGLMBComponent6D &c);
+
+		/** calculateWeight terms that depend on one landmark; det is -0.5 log det of its info with poses fixed */
+		struct LmTerms
+		{
+			double info = 0, desc = 0, scale = 0, pd = 0, miss = 0, exist = 0, chi = 0, det = 0;
+			int n = 0;
+			LmTerms &operator+=(const LmTerms &o)
+			{
+				info += o.info; desc += o.desc; scale += o.scale; pd += o.pd; miss += o.miss;
+				exist += o.exist; chi += o.chi; det += o.det; n += o.n;
+				return *this;
+			}
+		};
+		LmTerms lmTerms(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
+		/** twin_diag.csv: per applied twin merge, terms of src+dst before the move and after the re-optimization that follows it */
+		struct TwinDiag
+		{
+			int src, dst, nMoves, nClash;
+			LmTerms pre, post, opt; /**< post: right after the move; opt: after the re-optimization */
+		};
+		std::vector<std::vector<TwinDiag>> twinDiag_; /**< per component, this iteration */
+		/** merge_log.csv: per component and iteration, the mergeLM proposal and the weight change it came with */
+		struct MergeDiag
+		{
+			double parentWeight = std::numeric_limits<double>::quiet_NaN(); /**< weight of the hypothesis resampled into the component */
+			int del = -1, add = -1, delDet = 0, addDet = 0, nMoves = 0, nClash = 0, nNotCand = 0;
+			int status = -1; /**< -1 no proposal, 0 rejected by moveDetections, 1 applied, 2 del had no detections */
+		};
+		std::vector<MergeDiag> mergeDiag_;
+
+		/** scaleDescriptors: per-bin descriptors and refD of lm from its current associations */
+		void rebuildScaleDesc(VectorGLMBComponent6D &c, OrbslamMapPoint &lm);
+		/** majority descriptor of each scale bin of the measurements meas (bins[j] for meas[j]), sorted by bin; returns the most detected bin (first on ties) and its count */
+		int buildScaleDesc(const VectorGLMBComponent6D &c, const std::vector<std::pair<int, int>> &meas, const std::vector<int> &bins,
+						   std::vector<std::pair<int, ORBDescriptor>> &out, int &modeN) const;
+		static double modeLevel0(const std::vector<int> &bins, const std::vector<double> &lvl0, int modeBin)
+		{
+			double s = 0;
+			for (size_t j = 0; j < bins.size(); j++)
+				if (bins[j] == modeBin)
+					s += lvl0[j];
+			return s;
+		}
+
+		/** true if landmark lmId is a gated candidate of measurement nz at pose k (only within [minpose_, maxpose_)) */
+		bool isCandidate(VectorGLMBComponent6D &c, int k, int nz, int lmId);
+
+		/**
+		 * Reassign the measurements (k, nz) of src to dst. A measurement colliding with one dst already holds
+		 * in that frame (same octave when multiOctave) becomes clutter. Does nothing and returns false if
+		 * dst is not a candidate of some other measurement; relaxed: dst only needs to be in that keypose's field of view.
+		 */
+		bool moveDetections(VectorGLMBComponent6D &c, OrbslamMapPoint &src, OrbslamMapPoint &dst, const std::vector<std::pair<int, int>> &moves, bool relaxed = false);
 
 		/**
 		 * Use the probabilities calculated in sampleDA to initialize landmarks from  false alarms.
@@ -517,7 +1398,7 @@ void print_map(const MapType & m)
 		 */
 		void changeDA(VectorGLMBComponent6D &c,
 					  const std::vector<
-						  boost::bimap<int, int, boost::container::allocator<int>>> &da);
+						  VectorGLMBComponent6D::FrameBimap> &da);
 
 		/**
 		 * print the data association in component c
@@ -602,22 +1483,63 @@ void print_map(const MapType & m)
 
 		std::vector<VectorGLMBComponent6D> components_; /**< VGLMB components */
 		double bestWeight_ = -std::numeric_limits<double>::infinity();
-		std::vector<boost::bimap<int, int, boost::container::allocator<int>>> best_DA_;
+		std::vector<VectorGLMBComponent6D::FrameBimap> best_DA_;
 		int best_DA_max_detection_time_ = 0; /**< last association time */
 
-		std::map<
-			std::vector<boost::bimap<int, int, boost::container::allocator<int>>>,
-			EstimateWeight>
-			visited_;
+		struct VisitedCmp
+		{
+			bool reverse = false;
+			bool operator()(const std::vector<VectorGLMBComponent6D::FrameBimap> &a,
+							const std::vector<VectorGLMBComponent6D::FrameBimap> &b) const
+			{
+				if (!reverse)
+					return a < b;
+				if (a.size() != b.size())
+					return a.size() < b.size();
+				for (size_t k = a.size(); k-- > 0;)
+				{
+					const size_t sa = a[k].size(), sb = b[k].size();
+					if (sa != sb)
+						return sa < sb;
+					if (sa == 0)
+						continue;
+					auto ia = a[k].left.begin(), ea = a[k].left.end();
+					auto ib = b[k].left.begin();
+					for (; ia != ea; ++ia, ++ib)
+					{
+						if (ia->first != ib->first)
+							return ia->first < ib->first;
+						if (ia->second != ib->second)
+							return ia->second < ib->second;
+					}
+				}
+				return false;
+			}
+		};
+		using VisitedMap = std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight, VisitedCmp>;
+		VisitedMap visited_;
+		// hashes and weights of entries dropped by visitedPruneLogRatio that the maxWeightDifference
+		// rule would still keep; re-inserting one is refused as if the entry were still in visited_
+		std::unordered_map<uint64_t, double> visitedTombstones_;
+		std::map<double, std::vector<StampedPose>> stallTop_; /**< dumpStallTop: best hypotheses since coverage last advanced, by weight */
+		int stallTopCover_ = -1;
+		size_t indetDumped_ = 0;
+		std::unordered_map<uint64_t, IsamState> isamCache_; /**< isamCacheSize: by daHash of the hypothesis */
+		std::atomic<size_t> resampleHeld_{0}, resampleCached_{0}, resampleSibling_{0}, resampleRebuilt_{0}, resampleStale_{0};
+		std::atomic<size_t> lmDemoted_{0}, lmGatedLast_{0}; /**< gate_stats.csv: landmarks dropped from iSAM2 so far, gated landmarks in the last weighted component */
 		
 		EstimateWeight gt_est;
 		double startingStamp;
 		double temp_;
 		int minpose_ = 0; /**< sample data association from this pose  onwards*/
+		int daMinpose_ = 0; /**< minpose_ moved back by daExtraKeyposes keyposes: first pose whose associations sampleDA, merges and splits change */
 		int maxpose_ = 2; /**< optimize only up to this pose */
 		int maxpose_prev_ = 2;
 		int iteration_ = 0;
+		long mergeCount_ = 0, splitCount_ = 0, mergeTwinCount_ = 0; /**< applied mergeLM / splitLM / mergeTwins moves, all components */
+		long mergeMHTried_ = 0, mergeMHAccepted_ = 0;
 		int iterationBest_ = 0;
+		int lastGraphWriteIteration_ = -1000000; /**< iteration of the last video/beststate_* write */
 		double insertionP_ = 0.5;
 
 		// euroc dataset
@@ -635,24 +1557,20 @@ void print_map(const MapType & m)
 		std::vector<float> orbExtractorInvScaleFactors;
 		std::vector<float> orbExtractorScaleFactors;
 
-		ros::NodeHandle n;
-		ros::Publisher measurements_pub, trajectory_pub, gt_trajectory_pub, map_pub, association_pub;
+		rclcpp::Node::SharedPtr node_;
+		rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
 	};
 
 	//////////////////////////////// Implementation ////////////////////////
 
-	VectorGLMBSLAM6D::VectorGLMBSLAM6D() : n("~")
+	VectorGLMBSLAM6D::VectorGLMBSLAM6D() : node_(std::make_shared<rclcpp::Node>("hglmbslam"))
 	{
 		nThreads_ = 1;
 
 #ifdef _OPENMP
 		nThreads_ = omp_get_max_threads();
 #endif
-		measurements_pub = n.advertise<sensor_msgs::PointCloud2>("measurements", 1);
-		trajectory_pub = n.advertise<nav_msgs::Path>("est_traj", 1);
-		gt_trajectory_pub = n.advertise<nav_msgs::Path>("gt_traj", 1);
-		association_pub = n.advertise<visualization_msgs::Marker>("association", 1);
-		map_pub = n.advertise<sensor_msgs::PointCloud2>("map", 1);
+		marker_pub_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>("hglmbslam/marker", 10);
 	}
 
 	VectorGLMBSLAM6D::~VectorGLMBSLAM6D()
@@ -662,203 +1580,93 @@ void print_map(const MapType & m)
 	void VectorGLMBSLAM6D::publishMarkers(VectorGLMBComponent6D &c)
 	{
 
-		//print_map(c.DA_bimap_[0].left);
-		// latest pose tf
-		ros::spinOnce();
-		static tf2_ros::StaticTransformBroadcaster br;
-		ros::Time now = ros::Time::now();
-		geometry_msgs::TransformStamped transformStamped;
-
-		transformStamped.header.stamp = now;
-		transformStamped.header.frame_id = "map";
-		transformStamped.child_frame_id = "camera";
-
-		transformStamped.transform.translation.x = c.poses_[c.maxpose_-1].pose.translation()[0];
-		transformStamped.transform.translation.y = c.poses_[c.maxpose_-1].pose.translation()[1];
-		transformStamped.transform.translation.z = c.poses_[c.maxpose_-1].pose.translation()[2];
-
-		auto q = c.poses_[c.maxpose_-1].pose.rotation().toQuaternion();
-		transformStamped.transform.rotation.x = q.x();
-		transformStamped.transform.rotation.y = q.y();
-		transformStamped.transform.rotation.z = q.z();
-		transformStamped.transform.rotation.w = q.w();
-
-		br.sendTransform(transformStamped);
-
-		// measurements
-
-		// static pcl::PointCloud<pcl::PointXYZI>::Ptr z_cloud(new pcl::PointCloud<pcl::PointXYZI>);
-		// z_cloud->height = 1;
-		// z_cloud->width = c.poses_[c.maxpose_-1].point_camera_frame.size();
-		// z_cloud->is_dense = false;
-		// //z_cloud->resize(c.poses_[c.maxpose_-1].point_camera_frame.size());
-		// z_cloud->clear();
-		// for(int k = 0 ; k <c.maxpose_ ; k++){
-
-		// 	z_cloud->reserve(z_cloud->size()+c.poses_[k].point_camera_frame.size());
-		// 	for (int i = 0; i < c.poses_[k].point_camera_frame.size(); i++)
-		// 	{
-		// 		auto point_world_frame = c.poses_[k].pose.transformFrom(c.poses_[k].point_camera_frame[i]);
-				
-		// 		pcl::PointXYZI point ;
-		// 		point.x = point_world_frame[0];
-		// 		point.y = point_world_frame[1];
-		// 		point.z = point_world_frame[2];
-		// 		point.intensity = k;
-		// 		z_cloud->push_back(point);
-		// 		//std::cout << "z: " << z_cloud->at(i).x  << " , "<< z_cloud->at(i).y  << " , "<< z_cloud->at(i).z  << " \n";
-		// 	}
-		// }
-		// std::cout << "z size " << z_cloud->size() << "\n";
-		pcl::PCLPointCloud2 pcl_debug;
-		// sensor_msgs::PointCloud2 ros_debug;
-		// pcl::toPCLPointCloud2(*z_cloud, pcl_debug);
-		// pcl_conversions::fromPCL(pcl_debug, ros_debug);
-
-		// ros_debug.header.stamp = now;
-		// ros_debug.header.frame_id = "map";
-
-		// measurements_pub.publish(ros_debug);
-
-		// map
-
-		static pcl::PointCloud<pcl::PointXYZI>::Ptr map_cloud(new pcl::PointCloud<pcl::PointXYZI>);
-		map_cloud->height = 1;
-		map_cloud->is_dense = false;
-		int numlm = 0;
-		for (int i = 0; i < c.landmarks_.size(); i++)
+		auto makeMarker = [](const std::string &ns, int type, double scale, float r, float g, float b)
 		{
-			if (c.landmarks_[i].numDetections_ > 0)
+			visualization_msgs::msg::Marker m;
+			m.header.frame_id = "map";
+			m.header.stamp = rclcpp::Time(0);
+			m.ns = ns;
+			m.id = 0;
+			m.type = type;
+			m.action = visualization_msgs::msg::Marker::ADD;
+			m.pose.orientation.w = 1.0;
+			m.scale.x = scale;
+			m.scale.y = scale;
+			m.scale.z = scale;
+			m.color.a = 1.0;
+			m.color.r = r;
+			m.color.g = g;
+			m.color.b = b;
+			return m;
+		};
+		auto toPoint = [](const gtsam::Point3 &p)
+		{
+			geometry_msgs::msg::Point pt;
+			pt.x = p[0];
+			pt.y = p[1];
+			pt.z = p[2];
+			return pt;
+		};
+
+		visualization_msgs::msg::MarkerArray markers;
+
+		// current camera pose
+		auto camera = makeMarker("camera", visualization_msgs::msg::Marker::ARROW, 0.39, 1.0, 0.0, 0.0);
+		camera.scale.y = camera.scale.z = 0.039;
+		const auto &current_pose = c.poses_[c.maxpose_ - 1].pose;
+		camera.pose.position = toPoint(current_pose.translation());
+		auto q = (current_pose.rotation() * gtsam::Rot3::Ry(-M_PI / 2)).toQuaternion();
+		camera.pose.orientation.x = q.x();
+		camera.pose.orientation.y = q.y();
+		camera.pose.orientation.z = q.z();
+		camera.pose.orientation.w = q.w();
+		markers.markers.push_back(camera);
+
+		// map, colored by detection ratio
+		auto map = makeMarker("map", visualization_msgs::msg::Marker::POINTS, 0.03, 0.0, 0.0, 0.0);
+		for (auto &lm : c.landmarks_)
+		{
+			if (lm.numDetections_ > 0)
 			{
-				numlm++;
+				map.points.push_back(toPoint(c.poses_[0].pose.transformFrom(lm.position)));
+				float ratio = std::clamp(lm.numDetections_ / (float)lm.numFoV_, 0.0f, 1.0f);
+				std_msgs::msg::ColorRGBA color;
+				color.r = 1.0 - ratio;
+				color.g = ratio;
+				color.b = 0.0;
+				color.a = 1.0;
+				map.colors.push_back(color);
 			}
 		}
-		map_cloud->width = numlm;
-		map_cloud->resize(numlm);
-		std::cout << termcolor::green <<" = nlandmarks: " <<numlm << "\n" <<termcolor::reset;
-		//numlm = 0;
-		int nmap=0;
-		for (int i = 0; i < c.landmarks_.size(); i++)
+		std::cout << termcolor::green << " = nlandmarks: " << map.points.size() << "\n" << termcolor::reset;
+		markers.markers.push_back(map);
+
+		// estimated trajectory
+		auto trajectory = makeMarker("est_traj", visualization_msgs::msg::Marker::LINE_STRIP, 0.03, 1.0, 0.5, 0.0);
+		for (auto &pose : c.poses_)
+			trajectory.points.push_back(toPoint(pose.pose.translation()));
+		markers.markers.push_back(trajectory);
+
+		// ground truth trajectory
+		auto gt_trajectory = makeMarker("gt_traj", visualization_msgs::msg::Marker::LINE_STRIP, 0.03, 0.0, 1.0, 0.0);
+		for (auto &pose : gt_est.trajectory)
+			gt_trajectory.points.push_back(toPoint(pose.pose.translation()));
+		markers.markers.push_back(gt_trajectory);
+
+		// associations
+		auto associations = makeMarker("association", visualization_msgs::msg::Marker::LINE_LIST, 0.02, 0.0, 1.0, 0.0);
+		for (int k = 0; k < c.maxpose_; k++)
 		{
-			auto &lm=c.landmarks_[i];
-			if (c.landmarks_[i].numDetections_ > 0)
+			for (auto iter = c.DA_bimap_[k].left.begin(), iend = c.DA_bimap_[k].left.end(); iter != iend; ++iter)
 			{
-				auto pos =  c.poses_[0].pose.transformFrom( c.landmarks_[i].position );
-				map_cloud->at(nmap).x = pos[0];
-				map_cloud->at(nmap).y = pos[1];
-				map_cloud->at(nmap).z = pos[2];
-				
-				map_cloud->at(nmap).intensity = c.landmarks_[i].numDetections_ / (float)c.landmarks_[i].numFoV_;
-
-				// map_cloud->at(nmap).intensity = std::binary_search(lm.is_in_fov_.begin(), lm.is_in_fov_.end(), c.maxpose_-1);
-
-				nmap++;
+				associations.points.push_back(toPoint(c.landmarks_[iter->second - c.landmarks_[0].id].position));
+				associations.points.push_back(toPoint(c.poses_[k].pose.transformFrom(c.poses_[k].point_camera_frame[iter->first])));
 			}
-
-		}
-
-		sensor_msgs::PointCloud2 ros_map_cloud;
-		pcl::toPCLPointCloud2(*map_cloud, pcl_debug);
-		pcl_conversions::fromPCL(pcl_debug, ros_map_cloud);
-
-		ros_map_cloud.header.stamp = now;
-		ros_map_cloud.header.frame_id = "map";
-
-		map_pub.publish(ros_map_cloud);
-
-		// trajectory
-		nav_msgs::Path path;
-		path.header.stamp = now;
-		path.header.frame_id = "map";
-
-		path.poses.resize(c.poses_.size());
-		for (int i = 0; i < c.poses_.size(); i++)
-		{
-			path.poses[i].header.stamp = now;
-			path.poses[i].header.frame_id = "map";
-			path.poses[i].pose.position.x = c.poses_[i].pose.translation()[0];
-			path.poses[i].pose.position.y = c.poses_[i].pose.translation()[1];
-			path.poses[i].pose.position.z = c.poses_[i].pose.translation()[2];
-			auto q =  c.poses_[i].pose.rotation().toQuaternion();
-			path.poses[i].pose.orientation.x = q.x();
-			path.poses[i].pose.orientation.y = q.y();
-			path.poses[i].pose.orientation.z = q.z();
-			path.poses[i].pose.orientation.w = q.w();
-		}
-		trajectory_pub.publish(path);
-
-	// gt trajectory
-		nav_msgs::Path gtpath;
-		gtpath.header.stamp = now;
-		gtpath.header.frame_id = "map";
-
-		gtpath.poses.resize(gt_est.trajectory.size());
-		for (int i = 0; i < gt_est.trajectory.size(); i++)
-		{
-			gtpath.poses[i].header.stamp = now;
-			gtpath.poses[i].header.frame_id = "map";
-			gtpath.poses[i].pose.position.x = gt_est.trajectory[i].pose.translation()[0];
-			gtpath.poses[i].pose.position.y = gt_est.trajectory[i].pose.translation()[1];
-			gtpath.poses[i].pose.position.z = gt_est.trajectory[i].pose.translation()[2];
-			auto q =  gt_est.trajectory[i].pose.rotation().toQuaternion();
-			gtpath.poses[i].pose.orientation.x = q.x();
-			gtpath.poses[i].pose.orientation.y = q.y();
-			gtpath.poses[i].pose.orientation.z = q.z();
-			gtpath.poses[i].pose.orientation.w = q.w();
-		}
-		gt_trajectory_pub.publish(gtpath);
-
-
-		// Associations
-		visualization_msgs::Marker as_marker;
-		as_marker.header.frame_id = "map";
-		as_marker.header.stamp = ros::Time();
-		as_marker.ns = "my_namespace";
-		as_marker.id = 0;
-		as_marker.type = visualization_msgs::Marker::LINE_LIST;
-		as_marker.action = visualization_msgs::Marker::ADD;
-		as_marker.pose.position.x = 0;
-		as_marker.pose.position.y = 0;
-		as_marker.pose.position.z = 0;
-		as_marker.pose.orientation.x = 0.0;
-		as_marker.pose.orientation.y = 0.0;
-		as_marker.pose.orientation.z = 0.0;
-		as_marker.pose.orientation.w = 1.0;
-		as_marker.scale.x = 0.02;
-		as_marker.scale.y = 0.02;
-		as_marker.scale.z = 0.02;
-		as_marker.color.a = 1.0; // Don't forget to set the alpha!
-		as_marker.color.r = 0.0;
-		as_marker.color.g = 1.0;
-		as_marker.color.b = 0.0;
-		int a=0;
-
-		for(int k=0; k<c.maxpose_; k++){
-		as_marker.points.resize(as_marker.points.size()+2*c.DA_bimap_[k].size());
-
-		for (auto iter = c.DA_bimap_[k].left.begin(), iend = c.DA_bimap_[k].left.end(); iter != iend;
-			 ++iter)
-		{
-		
-
-			as_marker.points[a].x = c.landmarks_[iter->second - c.landmarks_[0].id].position[0];
-			as_marker.points[a].y = c.landmarks_[iter->second - c.landmarks_[0].id].position[1];
-			as_marker.points[a].z = c.landmarks_[iter->second - c.landmarks_[0].id].position[2];
-
-			auto point_world_frame = c.poses_[k].pose.transformFrom(c.poses_[k].point_camera_frame[iter->first]);
-
-			as_marker.points[a+1].x = point_world_frame[0];
-			as_marker.points[a+1].y = point_world_frame[1];
-			as_marker.points[a+1].z = point_world_frame[2];
-
-			a+=2;
-		}
-
 		}
 		std::cout << "n ass: " << c.DA_bimap_[c.maxpose_-1].size()  << "  nz: "  << c.poses_[c.maxpose_-1].Z_.size() << "\n";
+		markers.markers.push_back(associations);
 
-		association_pub.publish(as_marker);
-		ros::spinOnce();
+		marker_pub_->publish(markers);
 
 // show last image
 
@@ -913,10 +1721,21 @@ void print_map(const MapType & m)
 
 	void VectorGLMBSLAM6D::changeDA(VectorGLMBComponent6D &c,
 									const std::vector<
-										boost::bimap<int, int, boost::container::allocator<int>>> &da)
+										VectorGLMBComponent6D::FrameBimap> &da)
 	{
-		// update bimaps!!!
-		c.DA_bimap_ = da;
+		// update bimaps!!! (a component often draws the hypothesis it already holds)
+		// compared through the right view so the order of a landmark's measurements matches as well
+		auto sameFrame = [](const VectorGLMBComponent6D::FrameBimap &a, const VectorGLMBComponent6D::FrameBimap &b)
+		{
+			return a.size() == b.size() && std::equal(a.right.begin(), a.right.end(), b.right.begin(),
+													  [](const auto &x, const auto &y) { return x.first == y.first && x.second == y.second; });
+		};
+		if (c.DA_bimap_.size() != da.size())
+			c.DA_bimap_ = da;
+		else
+			for (size_t k = 0; k < da.size(); k++)
+				if (!sameFrame(c.DA_bimap_[k], da[k]))
+					c.DA_bimap_[k] = da[k];
 
 		// update the numdetections
 		for (auto &mp : c.landmarks_)
@@ -941,31 +1760,95 @@ void print_map(const MapType & m)
 		checkDA(c);
 
 	}
+	inline uint64_t daHash(const VectorGLMBComponent6D::BimapType &da)
+	{
+		uint64_t h = 1469598103934665603ULL;
+		auto mix = [&h](uint64_t v)
+		{
+			h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+			h *= 1099511628211ULL;
+		};
+		for (size_t k = 0; k < da.size(); k++)
+		{
+			mix(da[k].size());
+			for (auto &a : da[k].left)
+				mix((uint64_t(uint32_t(a.first)) << 32) | uint32_t(a.second));
+		}
+		return h;
+	}
+
 	void VectorGLMBSLAM6D::sampleComponents()
 	{
+		if (config.visitedPruneLogRatio_ > 0)
+		{
+			double maxw = -std::numeric_limits<double>::infinity();
+			for (auto &v : visited_)
+				maxw = std::max(maxw, v.second.weight);
+			for (auto it = visited_.begin(); it != visited_.end();)
+			{
+				if ((it->second.weight - maxw) / temp_ < -config.visitedPruneLogRatio_)
+				{
+					uint64_t h = daHash(it->first);
+					visitedTombstones_[h] = it->second.weight;
+					if (config.isamPersistentSharing_)
+						isamCache_.erase(h);
+					it = visited_.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+		}
+
+		if (config.visitedMaxEntries_ > 0 && visited_.size() > config.visitedMaxEntries_)
+		{
+			// drop the lowest weights down to the cap
+			std::vector<double> weights;
+			weights.reserve(visited_.size());
+			for (auto &v : visited_)
+				weights.push_back(v.second.weight);
+			size_t numDrop = visited_.size() - config.visitedMaxEntries_;
+			std::nth_element(weights.begin(), weights.begin() + numDrop - 1, weights.end());
+			double threshold = weights[numDrop - 1];
+			for (auto it = visited_.begin(); it != visited_.end() && numDrop > 0;)
+			{
+				if (it->second.weight <= threshold)
+				{
+					uint64_t h = daHash(it->first);
+					visitedTombstones_[h] = it->second.weight;
+					if (config.isamPersistentSharing_)
+						isamCache_.erase(h);
+					it = visited_.erase(it);
+					numDrop--;
+				}
+				else
+					++it;
+			}
+		}
 
 		// do logsumexp on the components to calculate probabilities
 
-		std::map<double, std::map<rfs::VectorGLMBComponent6D::BimapType, rfs::EstimateWeight>::iterator > probs_to_iterator;
+		std::map<double, VisitedMap::iterator> probs_to_iterator;
 		std::vector<double> probs(visited_.size(), 0);
 		double maxw = -std::numeric_limits<double>::infinity();
-		for (auto it = visited_.begin(), it_end = visited_.end(); it != it_end;
-			 it++)
+		for (auto entry = visited_.begin(), entry_end = visited_.end(); entry != entry_end;
+			 entry++)
 		{
-			if (it->second.weight > maxw)
-				maxw = it->second.weight;
+			if (entry->second.weight > maxw)
+				maxw = entry->second.weight;
 		}
 		int i = 1;
 		probs[0] = std::exp((visited_.begin()->second.weight - maxw) / temp_);
 		probs_to_iterator.insert({std::exp((visited_.begin()->second.weight - maxw) / temp_) , visited_.begin()});
-		for (auto it = std::next(visited_.begin()), it_end = visited_.end();
-			 it != it_end; i++, it++)
+		for (auto entry = std::next(visited_.begin()), entry_end = visited_.end();
+			 entry != entry_end; i++, entry++)
 		{
-			if (it->second.weight > maxw)
-				maxw = it->second.weight;
-			probs[i] = probs[i - 1] + std::exp((it->second.weight - maxw) / temp_);
+			if (entry->second.weight > maxw)
+				maxw = entry->second.weight;
+			probs[i] = probs[i - 1] + std::exp((entry->second.weight - maxw) / temp_);
 
-			probs_to_iterator.insert({probs[i] , it});
+			probs_to_iterator.insert({probs[i] , entry});
 		}
 		/*
 		 std:: cout << "maxw " << maxw <<  "  temp " << temp_ << "\n";
@@ -979,13 +1862,68 @@ void print_map(const MapType & m)
 		double r1 = dist(randomGenerators_[0]);
 		double r2 = dist(randomGenerators_[0]);
 		int j = 0;
-		auto it = visited_.begin();
+		std::vector<uint64_t> heldHash; // diagnostic: hypotheses the components hold before this resample
+		if (config.dumpIndeterminate_ > 0)
+			for (auto &c : components_)
+				heldHash.push_back(daHash(c.DA_bimap_));
+		std::vector<decltype(visited_.begin())> da1s, da2s;
+		for (size_t i = 0; i < components_.size(); i++)
+		{
+			da1s.push_back(probs_to_iterator.lower_bound(r1)->second);
+			da2s.push_back(probs_to_iterator.lower_bound(r2)->second);
+			r1 = fmod(r1 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
+			r2 = fmod(r2 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
+		}
+		std::unordered_map<uint64_t, IsamState> prevActive;
+		if (config.isamPersistentSharing_)
+		{
+			std::unordered_set<uint64_t> needed;
+			for (size_t i = 0; i < da1s.size(); i++)
+			{
+				uint64_t h = daHash(da1s[i]->first);
+				if (!isamCache_.count(h))
+					needed.insert(h);
+			}
+			if (!needed.empty())
+			{
+				for (const auto &comp : components_)
+				{
+					if (!comp.isam || !std::isfinite(comp.logweight_))
+						continue;
+					uint64_t h = daHash(comp.DA_bimap_);
+					if (needed.count(h) && !prevActive.count(h))
+						prevActive.emplace(h, IsamState{comp.logweight_, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
+				}
+			}
+		}
+		// components are independent; the diagnostic csv and crossover stay sequential
+		#pragma omp parallel for schedule(dynamic) if (config.dumpIndeterminate_ == 0 && !config.doCrossover)
 		for (int i = 0; i < components_.size(); i++)
 		{
 			auto &c = components_[i];
-			auto  da1 = probs_to_iterator.lower_bound(r1)->second;
-			auto  da2 = probs_to_iterator.lower_bound(r2)->second;
+			auto  da1 = da1s[i];
+			auto  da2 = da2s[i];
+			if (config.dumpIndeterminate_ > 0)
+			{
+				// diagnostic: associations that differ between the component's DA (what its iSAM2 holds) and the one it is given
+				int removed = 0, added = 0, kept = 0;
+				for (int k = 0; k < c.DA_bimap_.size() && k < da1->first.size(); k++)
+				{
+					for (const auto &a : c.DA_bimap_[k].left)
+					{
+						auto f = da1->first[k].left.find(a.first);
+						(f != da1->first[k].left.end() && f->second == a.second) ? kept++ : removed++;
+					}
+					added += da1->first[k].size();
+				}
+				added -= kept;
+				std::ofstream(config.resultFolder + "/resample.csv", std::ios::app)
+					<< iteration_ << "," << i << "," << removed << "," << added << "," << kept << ","
+					<< (std::find(heldHash.begin(), heldHash.end(), daHash(da1->first)) != heldHash.end()) << "\n";
+			}
 
+			bool syncIsam = config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0 || config.isamPersistentSharing_;
+			uint64_t heldBefore = syncIsam ? daHash(c.DA_bimap_) : 0;
 			if (config.doCrossover){
 				auto da = sexyTime(da1->first , da2->first);
 				// add data association j to component i
@@ -993,6 +1931,10 @@ void print_map(const MapType & m)
 			}else{
 				changeDA(c, da1->first);
 			}
+			if (config.mergeLog_)
+				mergeDiag_[i].parentWeight = da1->second.weight;
+			if (syncIsam)
+				syncIsamOnResample(c, heldBefore, config.isamPersistentSharing_ ? &prevActive : nullptr);
 			
 			for(int k = 0 ; k < c.poses_.size() ; k++){
 
@@ -1006,11 +1948,16 @@ void print_map(const MapType & m)
 						c.poses_[k].referenceKeypose = (k / config.keypose_skip) * config.keypose_skip;
 						c.poses_[k].transformFromReferenceKeypose = c.poses_[c.poses_[k].referenceKeypose].pose.transformPoseTo(c.poses_[k].pose);
 
-						for (auto iter = c.DA_bimap_[k].left.begin(), iend = c.DA_bimap_[k].left.end(); iter != iend;
-						++iter){
-							auto &lm = c.landmarks_[ iter->second - c.landmarks_[0].id ];
+						// iterate a copy: dropping a landmark's last other detection erases all its entries in that frame, which can be this frame (a twin at another octave)
+						std::vector<std::pair<int, int>> assocs;
+						for (auto &a : c.DA_bimap_[k].left)
+							assocs.push_back({a.first, a.second});
+						for (auto [nz, lmId] : assocs){
+							if (c.DA_bimap_[k].left.find(nz) == c.DA_bimap_[k].left.end())
+								continue;
+							auto &lm = c.landmarks_[ lmId - c.landmarks_[0].id ];
 							lm.numDetections_--;
-							lm.is_detected.erase(k);
+							lm.eraseDetection(k);
 							if (lm.numDetections_ == 1){
 								int k_remove = * lm.is_detected.begin();
 								c.DA_bimap_[k_remove].right.erase(lm.id);
@@ -1034,18 +1981,24 @@ void print_map(const MapType & m)
 			
 
 
-			for (auto it: it->second.estimate){
-				if (it.key  < c.poses_.size()){
-					c.poses_[it.key].pose =  it.value.cast<PoseType>();
+			for (auto keyValue : da1->second.estimate){
+				if (isNavKey(keyValue.key))
+					continue;
+				if (keyValue.key  < c.poses_.size()){
+					c.poses_[keyValue.key].pose =  keyValue.value.cast<PoseType>();
 				}else{
-					c.landmarks_[it.key-c.landmarks_[0].id].position = it.value.cast<PointType>();
+					c.landmarks_[keyValue.key-c.landmarks_[0].id].position = keyValue.value.cast<PointType>();
 				}
 			}
+			if (config.maxRelDepthSigma_ > 0)
+			{
+				// the hypothesis stores a position only for landmarks that were in its iSAM2
+				c.lmInGraph.assign(c.landmarks_.size(), 0);
+				for (auto &lm : c.landmarks_)
+					c.lmInGraph[lm.id - c.landmarks_[0].id] = da1->second.estimate.exists(lm.id);
+			}
 
-			// std::cout  << "sample w: " << it->second << " j " << j  << " r " << r <<" prob "  << probs[j]<< "\n";
-
-			r1 = fmod(r1 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
-			r2 = fmod(r2 + probs[probs.size() - 1] / components_.size() , probs[probs.size() - 1]);
+			// std::cout  << "sample w: " << da1->second.weight << " j " << j  << " r " << r1 <<" prob "  << probs[j]<< "\n";
 		}
 	}
 
@@ -1185,29 +2138,21 @@ void print_map(const MapType & m)
 			// }
 
 
-			// plot stereo matches
-			cv::Mat imLeftKeys, imRightKeys, imMatches;
-			cv::Scalar kpColor = cv::Scalar(255, 0, 0);
-
-			cv::drawMatches(imLeft_rect,
-							initial_component_.poses_[ni].keypoints_left, imRight_rect,
-							initial_component_.poses_[ni].keypoints_right,
-							initial_component_.poses_[ni].matches_left_to_right, imMatches);
-
-			// cv::drawKeypoints(imRight_rect,
-			// 				  initial_component_.poses_[ni].keypoints_right, imRightKeys,
-			// 				  kpColor);
-			// cv::drawKeypoints(imLeft_rect,
-			// 				  initial_component_.poses_[ni].keypoints_left, imLeftKeys,
-			// 				  kpColor);
-			  cv::imshow("matches", imMatches);
-			 //cv::imshow("imLeft", imLeft);
-			 //cv::imshow("imLeft_rect", imLeft_rect);
-
-			 cv::waitKey(1); // Wait for a keystroke in the window
+			if (config.use_gui_)
+			{
+				cv::Mat imMatches;
+				cv::drawMatches(imLeft_rect,
+								initial_component_.poses_[ni].keypoints_left, imRight_rect,
+								initial_component_.poses_[ni].keypoints_right,
+								initial_component_.poses_[ni].matches_left_to_right, imMatches);
+				cv::imshow("matches", imMatches);
+				cv::waitKey(1);
+			}
 			std::cout << ni + 1 << "/" << nImages << "                                   \r";
 		}
 		std::cout << "\n";
+		if (config.imu_)
+			loadImu();
 	}
 
 	void VectorGLMBSLAM6D::computeStereoMatches(OrbslamPose &pose)
@@ -1218,6 +2163,11 @@ void print_map(const MapType & m)
 
 		pose.mvScaleFactors = mpORBextractorLeft->GetScaleFactors();
 		pose.mnScaleLevels = mpORBextractorLeft->GetLevels();
+		if (config.predictScale_)
+		{
+			pose.mfScaleFactor = mpORBextractorLeft->GetScaleFactor();
+			pose.mfLogScaleFactor = std::log(pose.mfScaleFactor);
+		}
 
 		static constexpr int thOrbDist = (orb_th_high + orb_th_low) / 2;
 
@@ -1437,11 +2387,173 @@ void print_map(const MapType & m)
 		config.staticframes = node["staticframes"].as<int>();
 
 		config.maxWeightDifference = node["maxWeightDifference"].as<double>();
+		if (node["visitedPruneLogRatio"])
+			config.visitedPruneLogRatio_ = node["visitedPruneLogRatio"].as<double>();
+		if (node["tbbMaxThreads"])
+			config.tbbMaxThreads_ = node["tbbMaxThreads"].as<int>();
+		if (node["fovCacheTol"])
+			config.fovCacheTol_ = node["fovCacheTol"].as<double>();
+		if (node["fovCacheVerify"])
+			config.fovCacheVerify_ = node["fovCacheVerify"].as<bool>();
+		if (node["predictScale"])
+			config.predictScale_ = node["predictScale"].as<bool>();
+		if (node["visitedMaxEntries"])
+			config.visitedMaxEntries_ = node["visitedMaxEntries"].as<size_t>();
+		if (node["rebuildIsamOnResample"])
+			config.rebuildIsamOnResample_ = node["rebuildIsamOnResample"].as<bool>();
+		if (node["maxRelDepthSigma"])
+			config.maxRelDepthSigma_ = node["maxRelDepthSigma"].as<double>();
+		if (node["maxDistanceFactor"])
+			config.maxDistanceFactor_ = node["maxDistanceFactor"].as<double>();
+		if (node["descOctaveScale"])
+		{
+			config.descOctaveScale_ = node["descOctaveScale"].as<std::vector<double>>();
+			if (config.descOctaveScale_.size() != 4 || !config.predictScale_)
+				throw std::runtime_error("descOctaveScale needs 4 values and predictScale");
+		}
+		if (node["scaleDescriptors"])
+			config.scaleDescriptors_ = node["scaleDescriptors"].as<bool>();
+		if (node["descScaleCost"])
+		{
+			config.descScaleCost_ = node["descScaleCost"].as<std::vector<double>>();
+			if (config.descScaleCost_.size() != 8)
+				throw std::runtime_error("descScaleCost needs 8 values");
+		}
+		if (node["mergeTwinMaxBits"])
+		{
+			config.mergeTwinMaxBits_ = node["mergeTwinMaxBits"].as<std::vector<double>>();
+			if (config.mergeTwinMaxBits_.size() != 3)
+				throw std::runtime_error("mergeTwinMaxBits needs 3 values");
+		}
+		if (node["visHMM"])
+		{
+			config.visHMM_ = node["visHMM"].as<std::vector<double>>();
+			if (config.visHMM_.size() != 3)
+				throw std::runtime_error("visHMM needs 3 values");
+			if (!node["pdOctaveRatio"])
+				throw std::runtime_error("visHMM needs pdOctaveRatio");
+		}
+		if (node["visInit"])
+			config.visInit_ = node["visInit"].as<double>();
+		if (node["visPDAngles"])
+			config.visPDAngles_ = node["visPDAngles"].as<std::vector<double>>();
+		if (node["visPD"])
+		{
+			config.visPD_ = node["visPD"].as<std::vector<double>>();
+			if (config.visPD_.size() != 7 * (config.visPDAngles_.size() + 1))
+				throw std::runtime_error("visPD needs 7 values per visPDAngles bin, plus 7 for the open bin");
+		}
+		if (node["mergeTwinAll"])
+			config.mergeTwinAll_ = node["mergeTwinAll"].as<bool>();
+		if (node["mergeTwinProb"])
+			config.mergeTwinProb_ = node["mergeTwinProb"].as<double>();
+		if (node["twinDiag"])
+			config.twinDiag_ = node["twinDiag"].as<bool>();
+		if (node["mergeLM"])
+			config.mergeLM_ = node["mergeLM"].as<bool>();
+		if (node["splitLM"])
+			config.splitLM_ = node["splitLM"].as<bool>();
+		if (node["mergeLog"])
+			config.mergeLog_ = node["mergeLog"].as<bool>();
+		if (node["mergeMHTries"])
+			config.mergeMHTries_ = node["mergeMHTries"].as<int>();
+		if (node["mergeMHRadius"])
+			config.mergeMHRadius_ = node["mergeMHRadius"].as<double>();
+		if (node["mergeMHMaxBits"])
+			config.mergeMHMaxBits_ = node["mergeMHMaxBits"].as<int>();
+		if (node["pdOctaveRatio"])
+		{
+			config.pdOctaveRatio_ = node["pdOctaveRatio"].as<std::vector<double>>();
+			if (config.pdOctaveRatio_.size() != 7 || !config.predictScale_)
+				throw std::runtime_error("pdOctaveRatio needs 7 values and predictScale");
+			for (int D = -3; D <= 3; D++)
+			{
+				double pd = slotPD(config.PD_, D);
+				slotLog_[D + 3] = {std::log(pd), std::log(1 - pd), std::log(pd / (1 - pd))};
+			}
+		}
+		if (node["pdAngleTau"])
+		{
+			config.pdAngleTau_ = node["pdAngleTau"].as<double>();
+			config.pdAngleA_ = node["pdAngleA"].as<double>();
+			config.pdAngleB_ = node["pdAngleB"].as<double>();
+		}
+		if (node["fullWindowAtEnd"])
+			config.fullWindowAtEnd_ = node["fullWindowAtEnd"].as<bool>();
+		if (node["isamCacheSize"])
+			config.isamCacheSize_ = node["isamCacheSize"].as<size_t>();
+		if (node["isamPersistentSharing"])
+			config.isamPersistentSharing_ = node["isamPersistentSharing"].as<bool>();
+		if (node["isamWindowOrdering"])
+			config.isamWindowOrdering_ = node["isamWindowOrdering"].as<bool>();
+		if (node["isamGroupImuWithPose"])
+			config.isamGroupImuWithPose_ = node["isamGroupImuWithPose"].as<bool>();
+		if (node["isamNoRelinEveryN"])
+			config.isamNoRelinEveryN_ = node["isamNoRelinEveryN"].as<int>();
+		if (node["isamNoRelinMinPose"])
+			config.isamNoRelinMinPose_ = node["isamNoRelinMinPose"].as<int>();
+		if (node["daExtraEveryN"])
+			config.daExtraEveryN_ = node["daExtraEveryN"].as<int>();
+		if (node["birthDeathAfterGibbs"])
+			config.birthDeathAfterGibbs_ = node["birthDeathAfterGibbs"].as<bool>();
+		if (node["fastMetaTol"])
+			config.fastMetaTol_ = node["fastMetaTol"].as<double>();
+		if (node["visitedReverseCmp"])
+			config.visitedReverseCmp_ = node["visitedReverseCmp"].as<bool>();
+		visited_ = VisitedMap(VisitedCmp{config.visitedReverseCmp_});
+		if (node["dumpDACandidates"])
+			config.dumpDACandidates_ = node["dumpDACandidates"].as<size_t>();
+		if (node["scaleLogWeight"])
+			config.scaleLogWeight_ = node["scaleLogWeight"].as<double>();
+		if (node["descriptorLogWeight"])
+			ORBDescriptor::logWeightPerBit = node["descriptorLogWeight"].as<double>();
+		if (node["dumpDetections"])
+			config.dumpDetections_ = node["dumpDetections"].as<size_t>();
+		if (node["dumpIndeterminate"])
+			config.dumpIndeterminate_ = node["dumpIndeterminate"].as<size_t>();
+		if (node["dumpStallTop"])
+			config.dumpStallTop_ = node["dumpStallTop"].as<size_t>();
+		if (node["isamUnconstrainedOrdering"])
+			config.isamUnconstrainedOrdering_ = node["isamUnconstrainedOrdering"].as<bool>();
+		if (node["eliminateLandmarksFirst"])
+			config.eliminateLandmarksFirst_ = node["eliminateLandmarksFirst"].as<bool>();
+		if (node["motionModel"])
+			config.motionModel_ = node["motionModel"].as<std::string>();
+		if (node["imu"])
+			config.imu_ = node["imu"].as<bool>();
+		if (node["imuNoise"])
+			config.imuNoise_ = node["imuNoise"].as<std::vector<double>>();
+		if (node["imuInitTime"])
+			config.imuInitTime_ = node["imuInitTime"].as<double>();
+		if (node["perturbImu"])
+			config.perturbImu_ = node["perturbImu"].as<double>();
+		if (node["imuPriorSigmas"])
+			config.imuPriorSigmas_ = node["imuPriorSigmas"].as<std::vector<double>>();
+		if (config.imuNoise_.size() != 4 || config.imuPriorSigmas_.size() != 3)
+		{
+			std::cerr << "imuNoise needs 4 values and imuPriorSigmas 3\n";
+			exit(1);
+		}
+		if (config.motionModel_ != "brownian" && config.motionModel_ != "cv" && config.motionModel_ != "ca" && config.motionModel_ != "cj")
+		{
+			std::cerr << "unknown motionModel " << config.motionModel_ << "\n";
+			exit(1);
+		}
+		if (node["accelerationDampingTime"])
+			config.accelerationDampingTime_ = node["accelerationDampingTime"].as<double>();
+		if (node["predictScaleNoMargin"])
+			config.predictScaleNoMargin_ = node["predictScaleNoMargin"].as<bool>();
+		if (node["useRectifiedIntrinsics"])
+			config.useRectifiedIntrinsics_ = node["useRectifiedIntrinsics"].as<bool>();
+		if (node["fovFreezeOld"])
+			config.fovFreezeOld_ = node["fovFreezeOld"].as<bool>();
 
 		config.crossoverNumIter_ = node["crossoverNumIter"].as<int>();
 		config.numPosesToOptimize_ = node["numPosesToOptimize"].as<int>();
 		config.doCrossover = node["doCrossover"].as<bool>();
 		config.keypose_skip = node["keypose_skip"].as<int>();
+		if (node["daExtraKeyposes"])
+			config.daExtraKeyposes_ = node["daExtraKeyposes"].as<int>();
 		config.finalStateFile_ = node["finalStateFile"].as<std::string>();
 
 
@@ -1453,6 +2565,11 @@ void print_map(const MapType & m)
 		config.isam2_parameters.findUnusedFactorSlots = true; 
 		config.isam2_parameters.factorization = gtsam::ISAM2Params::Factorization::CHOLESKY ;
 		config.isam2_parameters.enablePartialRelinearizationCheck = node["enablePartialRelinearizationCheck"].as<bool>();
+		config.isam2_parameters.persistentBayesTree = config.isamPersistentSharing_;
+		if (node["isamDogleg"])
+			config.isamDogleg_ = node["isamDogleg"].as<double>();
+		if (config.isamDogleg_ > 0)
+			config.isam2_parameters.optimizationParams = gtsam::ISAM2DoglegParams(config.isamDogleg_);
 
 
 		if (!YAML::convert<Eigen::Matrix3d>::decode(node["anchorInfo"],
@@ -1477,7 +2594,19 @@ void print_map(const MapType & m)
 			std::cerr << "could not load stereo info matrix \n";
 			exit(1);
 		}
-		config.stereo_noise = gtsam::noiseModel::Robust::Create(  gtsam::noiseModel::mEstimator::Huber::Create(4), gtsam::noiseModel::Isotropic::Sigma(3, 1/sqrt(config.stereoInfo_(0,0)) ));
+		if (node["stereoHuberK"])
+			config.stereoHuberK_ = node["stereoHuberK"].as<double>();
+		auto stereoKernel = [&]() -> gtsam::noiseModel::mEstimator::Base::shared_ptr {
+			if (config.stereoHuberK_ > 0)
+				return gtsam::noiseModel::mEstimator::Huber::Create(config.stereoHuberK_);
+			return gtsam::noiseModel::mEstimator::Null::Create();
+		};
+		config.stereo_noise = gtsam::noiseModel::Robust::Create(stereoKernel(), gtsam::noiseModel::Isotropic::Sigma(3, 1/sqrt(config.stereoInfo_(0,0)) ));
+		if (node["stereoSigmaOctaveScale"])
+			config.stereoSigmaOctaveScale_ = node["stereoSigmaOctaveScale"].as<double>();
+		for (int o = 0; o < node["ORBextractor.nLevels"].as<int>(); o++)
+			config.stereoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(stereoKernel(),
+				gtsam::noiseModel::Isotropic::Sigma(3, std::pow(config.stereoSigmaOctaveScale_, o) / sqrt(config.stereoInfo_(0, 0)))));
 
 		
 
@@ -1496,6 +2625,17 @@ void print_map(const MapType & m)
 		std::filesystem::create_directory(std::filesystem::path(config.resultFolder+"/video"));
 
 		config.use_gui_ = node["use_gui"].as<bool>();
+		if (node["seed"])
+		{
+			config.seed_ = node["seed"].as<long>();
+			srand48(config.seed_);
+		}
+		trace_.open(config.resultFolder + "/trace.csv");
+		trace_ << std::setprecision(17);
+		trace_ << "iteration,wall_s,component,logweight,best_logweight,maxpose,minpose,max_detection_time,"
+				  "best_DA_max_detection_time,frontier_k,frontier_nZ,frontier_n_assoc,frontier_n_candidates_nonclutter,"
+				  "seeded,ransac_inliers,ransac_ms,pose_jump_trans,pose_jump_rot,"
+				  "frontier_stamp,frontier_tx,frontier_ty,frontier_tz,frontier_qw,frontier_qx,frontier_qy,frontier_qz\n";
 
 		config.eurocTimestampsFilename_ = node["eurocTimestampsFilename"].as<std::string>();
 
@@ -1567,7 +2707,7 @@ void print_map(const MapType & m)
 		Eigen::Vector2d principal_point = {config.camera_parameters_[0].cx,
 										   config.camera_parameters_[0].cy};
 
-		config.cam_params = boost::make_shared<gtsam::Cal3_S2Stereo>(config.camera_parameters_[0].fx ,
+		config.cam_params = std::make_shared<gtsam::Cal3_S2Stereo>(config.camera_parameters_[0].fx ,
 																	config.camera_parameters_[0].fy ,
 																	0 ,                                     // 0 skew
 																	config.camera_parameters_[0].cx ,
@@ -1596,6 +2736,21 @@ void print_map(const MapType & m)
 									P2.rowRange(0, 3).colRange(0, 3),
 									config.camera_parameters_[1].newImSize, CV_32F,
 									config.camera_parameters_[1].M1, config.camera_parameters_[1].M2);
+
+		if (config.useRectifiedIntrinsics_)
+		{
+			config.camera_parameters_[0].fx = P1.at<double>(0, 0);
+			config.camera_parameters_[0].fy = P1.at<double>(1, 1);
+			config.camera_parameters_[0].cx = P1.at<double>(0, 2);
+			config.camera_parameters_[0].cy = P1.at<double>(1, 2);
+			config.stereo_baseline_f = config.stereo_baseline * config.camera_parameters_[0].fx;
+			config.cam_params = std::make_shared<gtsam::Cal3_S2Stereo>(config.camera_parameters_[0].fx,
+																		config.camera_parameters_[0].fy,
+																		0,
+																		config.camera_parameters_[0].cx,
+																		config.camera_parameters_[0].cy,
+																		config.stereo_baseline);
+		}
 
         
         std::cout << "config.camera_parameters_[1].cv_c0_to_camera: "
@@ -1635,7 +2790,7 @@ void print_map(const MapType & m)
 		config.orb_extractor.nLevels = node["ORBextractor.nLevels"].as<int>();
 		config.orb_extractor.iniThFAST = node["ORBextractor.iniThFAST"].as<int>();
 		config.orb_extractor.minThFAST = node["ORBextractor.minThFAST"].as<int>();
-		config.stereo_init_max_depth = node["stereo_init_max_depth"].as<double>();
+		config.stereo_init_min_disparity = node["stereo_init_min_disparity"].as<double>();
 
 		mpORBextractorLeft = new ORB_SLAM3::ORBextractor(
 			config.orb_extractor.nFeatures, config.orb_extractor.scaleFactor,
@@ -1683,27 +2838,54 @@ void print_map(const MapType & m)
 		
 		
 	}
+	inline int VectorGLMBSLAM6D::maxDetectionTime(const VectorGLMBComponent6D &c) const
+	{
+		int max_detection_time = std::max(maxpose_ - 1, 0);
+		while (max_detection_time > 0 && c.DA_bimap_[max_detection_time].size() == 0)
+			max_detection_time--;
+		return max_detection_time;
+	}
+
+	inline void VectorGLMBSLAM6D::writeTrace()
+	{
+		double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime_).count();
+		for (int i = 0; i < traceRows_.size(); i++)
+		{
+			auto &r = traceRows_[i];
+			auto q = r.frontier_pose.rotation().toQuaternion();
+			auto t = r.frontier_pose.translation();
+			trace_ << iteration_ << "," << wall_s << "," << i << "," << r.logweight << "," << bestWeight_ << ","
+				   << maxpose_ << "," << minpose_ << "," << r.max_detection_time << "," << best_DA_max_detection_time_ << ","
+				   << r.frontier_k << "," << r.frontier_nZ << "," << r.frontier_n_assoc << "," << r.frontier_n_candidates_nonclutter << ","
+				   << r.seeded << "," << r.ransac_inliers << "," << r.ransac_ms << "," << r.pose_jump_trans << "," << r.pose_jump_rot << ","
+				   << r.frontier_stamp << ","
+				   << t.x() << "," << t.y() << "," << t.z() << "," << q.w() << "," << q.x() << "," << q.y() << "," << q.z() << "\n";
+		}
+		trace_.flush();
+	}
+
 	inline void VectorGLMBSLAM6D::run(int numSteps)
 	{
+		startTime_ = std::chrono::steady_clock::now();
 
-		for (int i = 0; i < numSteps && ros::ok(); i++)
+		for (int i = 0; i < numSteps && rclcpp::ok(); i++)
 		{
 			maxpose_prev_ = maxpose_;
 			maxpose_ = 2 + components_[0].poses_.size() * i / (numSteps * 0.95);
 
-			if (best_DA_max_detection_time_ + 5 < maxpose_)
+			if (best_DA_max_detection_time_ + config.keypose_skip < maxpose_)
 			{
-				maxpose_ = best_DA_max_detection_time_ +5;// config.numPosesToOptimize_/2;
+				maxpose_ = best_DA_max_detection_time_ + config.keypose_skip;
 			}
 			if (maxpose_ > components_[0].poses_.size())
 				maxpose_ = components_[0].poses_.size();
 
 			if (maxpose_ > maxpose_prev_ && maxpose_>20){
-				if (visited_.size() < 10) maxpose_ = maxpose_prev_;
+				if (visited_.size() + visitedTombstones_.size() < 10) maxpose_ = maxpose_prev_;
 			}
 
 			
-			if (best_DA_max_detection_time_ == components_[0].poses_.size() - 1)
+			if (config.fullWindowAtEnd_ && best_DA_max_detection_time_ == components_[0].poses_.size() - 1)
 			{
 				minpose_ = 0;
 			}
@@ -1713,6 +2895,10 @@ void print_map(const MapType & m)
 									std::min(maxpose_ - 2 * config.numPosesToOptimize_,
 											 best_DA_max_detection_time_ - config.numPosesToOptimize_));
 			}
+			// poses before minpose_ are keyposes only at multiples of keypose_skip
+			daMinpose_ = minpose_;
+			if (config.daExtraKeyposes_ > 0 && minpose_ > 0 && (config.daExtraEveryN_ <= 1 || iteration_ % config.daExtraEveryN_ == 0))
+				daMinpose_ = std::max(0, (minpose_ - 1) / config.keypose_skip * config.keypose_skip - (config.daExtraKeyposes_ - 1) * config.keypose_skip);
 			for (auto &c : components_)
 			{
 				c.maxpose_ = maxpose_;
@@ -1723,6 +2909,143 @@ void print_map(const MapType & m)
 					  << best_DA_max_detection_time_ << "  " << minpose_ << "\n";
 			std::cout << "iteration: " << iteration_ << " / " << numSteps << "\n";
 			optimize(config.numLevenbergIterations_);
+			if (config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0 || config.isamPersistentSharing_)
+			{
+				std::ofstream sf(config.resultFolder + "/resample_stats.txt");
+				sf << "iteration " << iteration_ << " held " << resampleHeld_ << " cached " << resampleCached_
+				   << " sibling " << resampleSibling_ << " rebuilt " << resampleRebuilt_ << " stale " << resampleStale_
+				   << " cacheSize " << isamCache_.size();
+				if (config.isamPersistentSharing_ && (iteration_ % 50 == 0 || iteration_ == numSteps - 1))
+				{
+					auto [uniq, tot] = cliqueSharingStats();
+					sf << " uniqueCliques " << uniq << " totalCliques " << tot
+					   << " sharingRatio " << (tot > 0 ? double(uniq) / double(tot) : 1.0);
+				}
+				sf << "\n";
+			}
+			if (config.mergeLM_ || config.splitLM_ || !config.mergeTwinMaxBits_.empty() || config.mergeMHTries_ > 0)
+				std::ofstream(config.resultFolder + "/merge_split.csv", std::ios::app)
+					<< iteration_ << "," << mergeCount_ << "," << splitCount_ << "," << mergeTwinCount_ << "," << mergeMHTried_ << "," << mergeMHAccepted_ << "\n";
+			if (config.maxRelDepthSigma_ > 0)
+				std::ofstream(config.resultFolder + "/gate_stats.csv", std::ios::app)
+					<< iteration_ << "," << lmDemoted_ << "," << lmGatedLast_ << "\n";
+			if (config.dumpDetections_ > 0 && iteration_ % config.dumpDetections_ == 0)
+			{
+				// one row per existing landmark in the field of view of a keypose, for the highest-weight component
+				auto best = std::max_element(components_.begin(), components_.end(),
+					[](const VectorGLMBComponent6D &a, const VectorGLMBComponent6D &b) { return a.logweight_ < b.logweight_; });
+				std::ofstream f(config.resultFolder + "/detections.csv");
+				// map, poses and raw stereo detections, for analysis that does not use the associations
+				auto hex = [](const ORBDescriptor &d) {
+					std::ostringstream s;
+					for (int i = 0; i < 4; i++)
+						s << std::hex << std::setw(16) << std::setfill('0') << ((d.desc >> (64 * i)) & std::bitset<256>(~0ULL)).to_ullong();
+					return s.str();
+				};
+				auto poseRow = [](const gtsam::Pose3 &p) {
+					std::ostringstream s;
+					auto q = p.rotation().toQuaternion();
+					s << std::setprecision(10) << p.x() << "," << p.y() << "," << p.z() << "," << q.w() << "," << q.x() << "," << q.y() << "," << q.z();
+					return s.str();
+				};
+				std::ofstream fm(config.resultFolder + "/map.csv");
+				fm << "lm,numDet,birthK,x,y,z,nx,ny,nz,minD,maxD,desc\n";
+				for (auto &lm : best->landmarks_)
+					if (lm.numDetections_ > 0)
+						fm << lm.id << "," << lm.numDetections_ << "," << lm.birthPose->id << "," << std::setprecision(10) << lm.position.x() << "," << lm.position.y() << ","
+						   << lm.position.z() << "," << lm.normalVector.x() << "," << lm.normalVector.y() << "," << lm.normalVector.z() << ","
+						   << lm.mfMinDistance << "," << lm.mfMaxDistance << "," << hex(lm.descriptor) << "\n";
+				std::ofstream fp(config.resultFolder + "/poses.csv");
+				fp << "k,isKeypose,cx,cy,cz,cqw,cqx,cqy,cqz,bx,by,bz,bqw,bqx,bqy,bqz\n";
+				for (int k = 0; k < maxpose_; k++)
+					fp << k << "," << best->poses_[k].isKeypose << "," << poseRow(best->poses_[k].pose) << ","
+					   << poseRow(best->poses_[k].pose * config.base_link_to_cam0_se3.inverse()) << "\n";
+				if (!std::ifstream(config.resultFolder + "/frames.csv").good())
+				{
+					std::ofstream ff(config.resultFolder + "/frames.csv");
+					ff << "k,nz,uL,uR,v,octave,descL,descR\n";
+					for (int k = 0; k < best->poses_.size(); k++)
+					{
+						auto &pose = best->poses_[k];
+						for (int nz = 0; nz < pose.stereo_points.size(); nz++)
+						{
+							auto &match = pose.matches_left_to_right[nz];
+							ff << k << "," << nz << "," << pose.stereo_points[nz].uL() << "," << pose.stereo_points[nz].uR() << "," << pose.stereo_points[nz].v() << ","
+							   << pose.keypoints_left[match.queryIdx].octave << "," << hex(pose.descriptors_left[match.queryIdx]) << "," << hex(pose.descriptors_right[match.trainIdx]) << "\n";
+						}
+					}
+				}
+				f << "k,nZ,lm,detected,numDet,numFoV,birthK,depth,cosView,predScale,octave\n";
+				// one row per stereo measurement of a keypose; lm is -1 when it is unassociated (clutter)
+				std::ofstream fz(config.resultFolder + "/measurements.csv");
+				fz << "k,nz,uL,uR,v,octave,lm,descDist,errPx,scaleDiff\n";
+				for (int k = 0; k < maxpose_; k++)
+				{
+					auto &pose = best->poses_[k];
+					if (!pose.isKeypose)
+						continue;
+					std::unordered_map<int, int> fovIndex;
+					for (int n = 0; n < pose.fov_.size(); n++)
+						fovIndex[pose.fov_[n]] = n;
+					for (int nz = 0; nz < pose.Z_.size(); nz++)
+					{
+						int octave = pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
+						auto &z = pose.stereo_points[nz];
+						fz << k << "," << nz << "," << z.uL() << "," << z.uR() << "," << z.v() << "," << octave;
+						auto assoc = best->DA_bimap_[k].left.find(nz);
+						if (assoc == best->DA_bimap_[k].left.end())
+						{
+							fz << ",-1,,,\n";
+							continue;
+						}
+						auto &lm = best->landmarks_[assoc->second - best->landmarks_[0].id];
+						Eigen::Vector3d pCam = pose.pose.transformTo(lm.position);
+						auto fovIt = fovIndex.find(lm.id);
+						fz << "," << lm.id << ","
+						   << lm.descriptor.likelihood(pose.descriptors_left[pose.matches_left_to_right[nz].queryIdx], pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]) / ORBDescriptor::logWeightPerBit << ",";
+						if (pCam.z() > 0)
+							fz << (z - best->camera.project(pCam)).vector().norm();
+						fz << ",";
+						if (fovIt != fovIndex.end())
+							fz << std::abs(pose.predicted_scales[fovIt->second] - octave);
+						fz << "\n";
+					}
+					for (int n = 0; n < pose.fov_.size(); n++)
+					{
+						auto &lm = best->landmarks_[pose.fov_[n] - best->landmarks_[0].id];
+						if (lm.numDetections_ == 0)
+							continue;
+						auto assoc = best->DA_bimap_[k].right.find(lm.id);
+						bool detected = assoc != best->DA_bimap_[k].right.end();
+						Eigen::Vector3d pCam = pose.pose.transformTo(lm.position);
+						Eigen::Vector3d pBirth = lm.birthPose->pose.transformTo(lm.position);
+						f << k << "," << pose.Z_.size() << "," << lm.id << "," << detected << "," << lm.numDetections_ << "," << lm.numFoV_ << ","
+						  << lm.birthPose->id << "," << pCam.norm() << ","
+						  << (pose.pose.rotation() * pCam).normalized().dot((lm.birthPose->pose.rotation() * pBirth).normalized()) << ","
+						  << pose.predicted_scales[n] << ","
+						  << (detected ? pose.keypoints_left[pose.matches_left_to_right[assoc->second].queryIdx].octave : -1) << "\n";
+					}
+				}
+			}
+		}
+		if (config.dumpStallTop_ > 0)
+		{
+			std::ofstream weights(config.resultFolder + "/visited_weights.txt");
+			weights << std::setprecision(17);
+			size_t r = 0;
+			for (auto top = stallTop_.rbegin(); top != stallTop_.rend(); ++top, ++r)
+			{
+				weights << r << " " << top->first << "\n";
+				std::ofstream file(config.resultFolder + "/visited_" + std::to_string(r) + ".tum");
+				file << std::setprecision(20);
+				for (int k = 0; k < maxpose_ && k < (int)top->second.size(); k++)
+				{
+					PoseType p = top->second[k].pose * config.base_link_to_cam0_se3.inverse();
+					auto q = p.rotation().toQuaternion();
+					file << components_[0].poses_[k].stamp << " " << p.translation().x() << " " << p.translation().y() << " "
+						 << p.translation().z() << " " << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << "\n";
+				}
+			}
 		}
 	}
 
@@ -1746,7 +3069,23 @@ void print_map(const MapType & m)
 		}
 		gtsam::Pose3 displacement;
 
-		if (max_detection_time>0){
+		c.imuVelPred.clear();
+		const int m = max_detection_time;
+		if (config.imu_ && c.current_estimate.read().exists(velKey(m)) && c.current_estimate.read().exists(biasKey(m)))
+		{
+			// frames after the last associated one: IMU prediction from its pose, velocity and bias
+			gtsam::NavState state(c.poses_[m].pose, c.current_estimate.read().at<gtsam::Vector3>(velKey(m)));
+			auto bias = c.current_estimate.read().at<gtsam::imuBias::ConstantBias>(biasKey(m));
+			gtsam::PreintegratedCombinedMeasurements pim(imuParams_, bias);
+			for (int k = m + 1; k < maxpose_; k++)
+			{
+				imuIntegrate(pim, c.poses_[k - 1].stamp, c.poses_[k].stamp);
+				auto s = pim.predict(state, bias);
+				c.poses_[k].pose = gtsam::Pose3(s.pose().rotation().normalized(), s.pose().translation());
+				c.imuVelPred[k] = s.velocity();
+			}
+		}
+		else if (max_detection_time>0){
 			displacement = c.poses_[max_detection_time-1].pose.transformPoseTo(c.poses_[max_detection_time].pose);
 			displacement = gtsam::Pose3( displacement.rotation().normalized() , displacement.translation() );
 			
@@ -1767,6 +3106,23 @@ void print_map(const MapType & m)
 				c.poses_[k].pose = current_pose;
 
 			}
+		}
+
+		if (config.perturbImu_ > 0 && config.imu_ && c.current_estimate.read().exists(velKey(startk)) && c.current_estimate.read().exists(biasKey(startk)))
+		{
+			// one sample of IMU noise integrated from startk; each pose moves by the noisy-vs-clean integration difference
+			gtsam::NavState s0(c.poses_[startk].pose, c.current_estimate.read().at<gtsam::Vector3>(velKey(startk)));
+			auto bias = c.current_estimate.read().at<gtsam::imuBias::ConstantBias>(biasKey(startk));
+			gtsam::PreintegratedCombinedMeasurements clean(imuParams_, bias), noisy(imuParams_, bias);
+			gtsam::Vector6 drift = gtsam::Vector6::Zero();
+			for (int k = startk + 1; k < maxpose_; k++)
+			{
+				imuIntegrate(clean, c.poses_[k - 1].stamp, c.poses_[k].stamp);
+				imuIntegrate(noisy, c.poses_[k - 1].stamp, c.poses_[k].stamp, config.perturbImu_, &drift, threadnum);
+				gtsam::Pose3 p = c.poses_[k].pose * clean.predict(s0, bias).pose().between(noisy.predict(s0, bias).pose());
+				c.poses_[k].pose = gtsam::Pose3(p.rotation().normalized(), p.translation());
+			}
+			return;
 		}
 
 		displacement = c.poses_[startk].pose.transformPoseTo(c.poses_[startk+1].pose);
@@ -1826,7 +3182,7 @@ void print_map(const MapType & m)
 
 	void VectorGLMBSLAM6D::selectNN(VectorGLMBComponent6D &c)
 	{
-		std::vector<boost::bimap<int, int, boost::container::allocator<int>>> out;
+		std::vector<VectorGLMBComponent6D::FrameBimap> out;
 		out.resize(c.DA_bimap_.size());
 		for (int i = 0; i < maxpose_; i++)
 		{
@@ -1843,8 +3199,8 @@ void print_map(const MapType & m)
 
 			updateGraph(c);
 
-			c.isam_result = c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
-			c.current_estimate = c.isam->calculateBestEstimate();
+			c.isam_result = isamUpdate(c);
+			c.current_estimate.reset(isamEstimate(c));
 			loadEstimate(c);
 
 
@@ -1893,7 +3249,7 @@ void print_map(const MapType & m)
 						probs.i.push_back(c.DAProbs_[k][nz].i[a]);
 						if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 1)
 						{
-							likelihood += config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numFoV_) * std::log(1 - config.PD_);
+							likelihood += config.logExistenceOdds + lmLogMiss(c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id]);
 							// std::cout <<" single detection: increase:  " <<logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_) <<"\n";
 							probs.l.push_back(likelihood);
 						}
@@ -1915,7 +3271,7 @@ void print_map(const MapType & m)
 							if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 0)
 							{
 								likelihood +=
-									config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numFoV_) * std::log(1 - config.PD_);
+									config.logExistenceOdds + lmLogMiss(c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id]);
 								// std::cout <<" 0 detection: increase:  " << logExistenceOdds+ (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_)<<"\n";
 								probs.l.push_back(likelihood);
 							}
@@ -1953,7 +3309,7 @@ void print_map(const MapType & m)
 						{
 
 							c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_--;
-							c.landmarks_[selectedDA - c.landmarks_[0].id].is_detected.erase(k);
+							c.landmarks_[selectedDA - c.landmarks_[0].id].eraseDetection(k);
 
 							assert(c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_ >= 0);
 							c.DA_bimap_[k].left.replace_data(it, newdai);
@@ -1964,7 +3320,7 @@ void print_map(const MapType & m)
 						c.DA_bimap_[k].left.erase(it);
 					if(selectedDA>=0){
 						c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_--;
-						c.landmarks_[selectedDA - c.landmarks_[0].id].is_detected.erase(k);
+						c.landmarks_[selectedDA - c.landmarks_[0].id].eraseDetection(k);
 						assert(c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_ >= 0);
 					}
 					}
@@ -1983,12 +3339,12 @@ void print_map(const MapType & m)
 #endif
 		if (maxpose_ == 0)
 		{
-			std::vector<boost::bimap<int, int, boost::container::allocator<int>>> out(
+			std::vector<VectorGLMBComponent6D::FrameBimap> out(
 				map1);
 			return out;
 		}
 		boost::uniform_int<> random_merge_point(minpose_, maxpose_-1);
-		std::vector<boost::bimap<int, int, boost::container::allocator<int>>> out;
+		std::vector<VectorGLMBComponent6D::FrameBimap> out;
 		out.resize(map1.size());
 		int merge_point = random_merge_point(rfs::randomGenerators_[threadnum]);
 
@@ -2009,6 +3365,13 @@ void print_map(const MapType & m)
 	{
 
 		std::cout << "visited  " << visited_.size() << "\n";
+		double bestVisited = -std::numeric_limits<double>::infinity();
+		if (config.mergeLog_)
+		{
+			mergeDiag_.assign(components_.size(), MergeDiag());
+			for (auto &v : visited_)
+				bestVisited = std::max(bestVisited, v.second.weight);
+		}
 		// if (iteration_ % 15 == 0)
 		if (visited_.size() > 0)
 		{
@@ -2018,13 +3381,24 @@ void print_map(const MapType & m)
 		}
 
 
-		#pragma omp parallel for
+		traceRows_.assign(components_.size(), TraceRow());
+		twinDiag_.assign(components_.size(), {});
+		// each component's hypothesis, applied to visited_ and the best state after the loop in component order (not thread arrival order)
+		struct Pending
+		{
+			bool valid = false;
+			std::pair<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight> pair;
+			uint64_t hash = 0;
+		};
+		std::vector<Pending> pending(components_.size());
+		#pragma omp parallel for schedule(static)
 		for (int i = 0; i < components_.size(); i++)
 		{
 
 
 			
 			auto &c = components_[i];
+			auto &trace_row = traceRows_[i];
 
 			// if (iteration_ % 15 == 0){
 			// 	rebuildIsam(c);
@@ -2042,12 +3416,6 @@ void print_map(const MapType & m)
 
 
 
-			bool inserted;
-			std::map<
-			std::vector<boost::bimap<int, int, boost::container::allocator<int>>>,
-			EstimateWeight>::iterator it;
-
-
 			perturbTraj(c);
 			moveBirth(c);
 
@@ -2056,62 +3424,67 @@ void print_map(const MapType & m)
 			updateFoV(c);
 
 			if (!c.reverted_)
-				updateDAProbs(c, minpose_, maxpose_);
-			for (int p = 0; p < maxpose_; p++)
+				updateDAProbs(c, daMinpose_, maxpose_);
+
+			if (maxDetectionTime(c) + 1 < maxpose_)
 			{
-				c.prevDA_bimap_[p] = c.DA_bimap_[p];
+				int fk = maxDetectionTime(c) + 1;
+				trace_row.frontier_k = fk;
+				trace_row.frontier_nZ = c.poses_[fk].Z_.size();
+				trace_row.frontier_stamp = c.poses_[fk].stamp;
+				trace_row.frontier_pose = c.poses_[fk].pose;
+				for (auto &probs : c.DAProbs_[fk])
+					if (probs.i.size() > 1)
+						trace_row.frontier_n_candidates_nonclutter++;
 			}
 			double expectedChange = 0;
 
 
 			{
-				// do{
-				// checkGraph(c);
-				 //selectNN(c);
-				// checkGraph(c);
-				expectedChange += sampleDA(c);
-
-
-				if (iteration_ % config.birthDeathNumIter_ == 0)
-				{
+				auto runBirthDeath = [&]() {
 					switch ((iteration_ / config.birthDeathNumIter_) % 3)
 					{
 					case 0:
-						 expectedChange += sampleLMDeath(c);
-						// expectedChange += mergeLM(c);
+						expectedChange += sampleLMDeath(c);
 						break;
 					case 1:
-						 expectedChange += sampleLMBirth(c);
-						// expectedChange += mergeLM(c);
+						expectedChange += sampleLMBirth(c);
 						break;
-
 					case 2:
-						 expectedChange += sampleLMBirth(c);
-						 //expectedChange += mergeLM(c);
+						expectedChange += sampleLMBirth(c);
 						break;
 					}
+					if (config.mergeLM_)
+						mergeLM(c);
+					if (config.splitLM_)
+						splitLM(c);
+					if (!config.mergeTwinMaxBits_.empty())
+						mergeTwins(c);
+				};
 
+				expectedChange += sampleDA(c);
+
+				if (!config.birthDeathAfterGibbs_ && iteration_ % config.birthDeathNumIter_ == 0)
+				{
+					runBirthDeath();
 
 					checkGraph(c);
 					updateGraph(c);
 					checkGraph(c);
 
 					try{
-					c.isam_result = c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
+					c.isam_result = isamUpdate(c);
 					}catch(const std::exception& e){
+						dumpIndeterminate(c, e);
 						std::cout << termcolor::red <<  e.what();
-						//std::cout << "caught exception saving graph to graph.isam \n";
-						//gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.isam->calculateBestEstimate(), "graph.isam"	);
-						//c.isam->getFactorsUnsafe().saveGraph("graph.dot");
 						std::cout << "threadnum: "<<  threadnum << " \n";
 						std::cout << termcolor::reset ;
 						c.logweight_ = -std::numeric_limits<double>::infinity();
-						// throw e;
 						rebuildIsam(c);
 						continue;
 						
 					}
-					c.current_estimate = c.isam->calculateBestEstimate();
+					c.current_estimate.reset(isamEstimate(c));
 					loadEstimate(c);
 
 					moveBirth(c);
@@ -2119,8 +3492,13 @@ void print_map(const MapType & m)
 
 					checkGraph(c);
 					updateFoV(c);
-					checkGraph(c);	
-					updateDAProbs(c, minpose_, maxpose_);
+					checkGraph(c);
+					for (auto &d : twinDiag_[i])
+					{
+						d.opt = lmTerms(c, c.landmarks_[d.src - c.landmarks_[0].id]);
+						d.opt += lmTerms(c, c.landmarks_[d.dst - c.landmarks_[0].id]);
+					}
+					updateDAProbs(c, daMinpose_, maxpose_);
 
 				}
 
@@ -2128,35 +3506,17 @@ void print_map(const MapType & m)
 				{
 					if(ng%2==0){
 						expectedChange += sampleDA(c);
-						//reverseSampleDA(c);
+					}else if (multiOctave()){
+						// reverseSampleDA gives a landmark at most one measurement per frame
+						sampleDA(c);
 					}else{
 						reverseSampleDA(c);
-						//expectedChange += sampleDA(c);
 					}
-
-
-
 				}
-
-				
-				// if (iteration_ % config.birthDeathNumIter_ == 0)
-				// {
-				// 	switch ((iteration_ / config.birthDeathNumIter_) % 3)
-				// 	{
-				// 	case 0:
-				// 		 expectedChange += sampleLMBirth(c);
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-				// 	case 1:
-				// 		 expectedChange += sampleLMDeath(c);
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-
-				// 	case 2:
-				// 		 expectedChange += mergeLM(c);
-				// 		break;
-				// 	}
-				// }
+				if (config.birthDeathAfterGibbs_ && iteration_ % config.birthDeathNumIter_ == 0)
+					runBirthDeath();
+				if (config.mergeMHTries_ > 0)
+					mergeMH(c);
 			}
 
 
@@ -2166,12 +3526,13 @@ void print_map(const MapType & m)
 			checkGraph(c);
 
 			try{
-				c.isam_result = c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
+				c.isam_result = isamUpdate(c);
 				for(int isam_i = 0; isam_i < config.numLevenbergIterations_; isam_i++){
 					c.isam->update();
 				}
 			
 			}catch(const std::exception& e){
+					dumpIndeterminate(c, e);
 					std::cout << termcolor::red <<  e.what();
 					std::cout << "caught exception saving graph to graph.isam \n";
 					//gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.isam->calculateBestEstimate(), "graph.isam"	);
@@ -2185,7 +3546,7 @@ void print_map(const MapType & m)
 					continue;
 			}
 			
-			c.current_estimate = c.isam->calculateBestEstimate();
+			c.current_estimate.reset(isamEstimate(c));
 			
 			
 			loadEstimate(c);
@@ -2194,11 +3555,39 @@ void print_map(const MapType & m)
 			updateFoV(c);
 
 			calculateWeight(c);
+			if (config.mergeLog_)
+#pragma omp critical(mergelog)
+			{
+				auto &d = mergeDiag_[i];
+				std::ofstream f(config.resultFolder + "/merge_log.csv", std::ios::app);
+				f << std::setprecision(12) << iteration_ << "," << i << "," << temp_ << "," << bestVisited << "," << d.parentWeight << "," << c.logweight_ << "," << d.status << "," << d.del << "," << d.add << ","
+				  << d.delDet << "," << d.addDet << "," << d.nMoves << "," << d.nClash << "," << d.nNotCand;
+				if (d.del >= 0)
+					f << "," << c.landmarks_[d.del - c.landmarks_[0].id].numDetections_ << "," << c.landmarks_[d.add - c.landmarks_[0].id].numDetections_;
+				else
+					f << ",,";
+				f << "\n";
+			}
+			if (!twinDiag_[i].empty())
+#pragma omp critical(twindiag)
+			{
+				std::ofstream f(config.resultFolder + "/twin_diag.csv", std::ios::app);
+				auto put = [&](const LmTerms &t)
+				{ f << "," << t.n << "," << t.info << "," << t.desc << "," << t.scale << "," << t.pd << "," << t.miss << "," << t.exist << "," << t.chi << "," << t.det; };
+				for (auto &d : twinDiag_[i])
+				{
+					f << iteration_ << "," << i << "," << d.src << "," << d.dst << "," << d.nMoves << "," << d.nClash;
+					put(d.pre);
+					put(d.post);
+					put(d.opt);
+					f << "," << c.landmarks_[d.src - c.landmarks_[0].id].numDetections_ << "," << c.landmarks_[d.dst - c.landmarks_[0].id].numDetections_ << "," << c.logweight_ << "\n";
+				}
+			}
 
 			EstimateWeight to_insert;
 			to_insert.weight = c.logweight_;
 			to_insert.trajectory.resize(c.poses_.size() );
-			to_insert.estimate = c.current_estimate;
+			to_insert.estimate = c.current_estimate.read();
 			int max_detection_time_ = std::max(maxpose_ - 1, 0);
 			while (max_detection_time_ > 0 && c.DA_bimap_[max_detection_time_].size() == 0)
 			{
@@ -2213,6 +3602,7 @@ void print_map(const MapType & m)
 				c.poses_[numpose].pose = c.poses_[max_detection_time_].pose;
 			}
 			auto pair = std::make_pair(c.DA_bimap_, to_insert);
+			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0 || config.isamPersistentSharing_) ? daHash(pair.first) : 0;
 
 
 			for ( int numpose =minpose_+1 ; numpose < maxpose_; numpose++){
@@ -2230,6 +3620,10 @@ void print_map(const MapType & m)
 
 				//assert (dist<0.1);
 			}
+			trace_row.logweight = c.logweight_;
+			trace_row.max_detection_time = max_detection_time_;
+			if (trace_row.frontier_k >= 0)
+				trace_row.frontier_n_assoc = c.DA_bimap_[trace_row.frontier_k].size();
 			if ( c.logweight_ == -std::numeric_limits<double>::infinity()){
 				continue;
 			}
@@ -2239,14 +3633,61 @@ void print_map(const MapType & m)
 							  << termcolor::reset;
 			
 			checkGraph(c);
-			#pragma omp critical(insert)
+			pending[i] = {true, std::move(pair), pairHash};
+		}
+
+		for (int i = 0; i < components_.size(); i++)
+		{
+			if (!pending[i].valid)
+				continue;
+			auto &c = components_[i];
+			auto &pair = pending[i].pair;
+			auto &to_insert = pair.second;
+			const uint64_t pairHash = pending[i].hash;
+			bool inserted;
+			VisitedMap::iterator it;
+
+			// isamCacheSize: copy the solver only when it will enter the cache
+			auto cacheMin = [this]() {
+				auto m = isamCache_.begin();
+				for (auto e = isamCache_.begin(); e != isamCache_.end(); ++e)
+					if (e->second.weight < m->second.weight)
+						m = e;
+				return m;
+			};
+			bool cacheState = false;
+			IsamState state;
+			if (config.isamCacheSize_ > 0)
 			{
+				cacheState = !isamCache_.count(pairHash) && (isamCache_.size() < config.isamCacheSize_ || c.logweight_ > cacheMin()->second.weight);
+				if (cacheState)
+				{
+					auto isamSnap = config.isamPersistentSharing_
+										? c.isam->fork()
+										: std::make_shared<gtsam::ISAM2>(*c.isam);
+					state = {c.logweight_, std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
+				}
 			}
 
-			#pragma omp critical(bestweight)
 			{
+				if (cacheState && isamCache_.emplace(pairHash, std::move(state)).second && isamCache_.size() > config.isamCacheSize_)
+					isamCache_.erase(cacheMin());
+				if (config.dumpStallTop_ > 0)
+				{
+					if (best_DA_max_detection_time_ != stallTopCover_)
+					{
+						stallTop_.clear();
+						stallTopCover_ = best_DA_max_detection_time_;
+					}
+					stallTop_.emplace(c.logweight_, to_insert.trajectory);
+					if (stallTop_.size() > config.dumpStallTop_)
+						stallTop_.erase(stallTop_.begin());
+				}
 				if (c.logweight_ > bestWeight_-config.maxWeightDifference){
-					std::tie(it, inserted) = visited_.insert(pair);
+					if (!visitedTombstones_.empty() && visitedTombstones_.count(pairHash))
+						inserted = false;
+					else
+						std::tie(it, inserted) = visited_.insert(std::move(pair));
 					insertionP_ = insertionP_ * 0.99;
 					if (inserted){
 						insertionP_ += 0.01;
@@ -2274,10 +3715,15 @@ void print_map(const MapType & m)
 					// 		  << bestWeight_ << " ============\n"
 					// 		  << termcolor::reset;
 
-					gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.current_estimate, filename_g2o.str()	);
-					c.isam->saveGraph(filename_dot.str() );
+					// the full-graph dumps grow with the trajectory, so write at most once per 10 iterations
+					if (iteration_ - lastGraphWriteIteration_ >= 10)
+					{
+						lastGraphWriteIteration_ = iteration_;
+						gtsam::writeG2o 	( c.isam->getFactorsUnsafe() ,c.current_estimate.read(), filename_g2o.str()	);
+						c.isam->saveGraph(filename_dot.str() );
+					}
 					// std::cout << "globalchi2 " << c.isam_result.getErrorAfter() << "\n";
-					std::cout <<"  determinant not implemented: " << 0.0 << "\n";
+					std::cout <<"  log det H: " << c.logDetH_ << "\n";
 
 					std::stringstream name;
 					static int numbest=0;
@@ -2294,8 +3740,17 @@ void print_map(const MapType & m)
 						publishMarkers(c);
 					}
 
+					for (auto i = visitedTombstones_.begin(); i != visitedTombstones_.end();)
+					{
+						if (i->second < bestWeight_ - config.maxWeightDifference)
+							i = visitedTombstones_.erase(i);
+						else
+							++i;
+					}
 					for (auto i = visited_.begin(), last = visited_.end(); i != last; ) {
 					if (i->second.weight < bestWeight_-config.maxWeightDifference ) {
+						if (config.isamPersistentSharing_)
+							isamCache_.erase(daHash(i->first));
 						i = visited_.erase(i);
 					} else {
 						++i;
@@ -2308,6 +3763,7 @@ void print_map(const MapType & m)
 
 		}
 
+		writeTrace();
 		iteration_++;
 
 
@@ -2344,7 +3800,7 @@ void print_map(const MapType & m)
 				else
 				{
 					info_logw +=
-						-0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant() ));
+						-0.5 * (3 * std::log(2 * M_PI) - (std::log(config.stereoInfo_.determinant()) + stereoOctaveLogDet(measOctave(c.poses_[k], nz))));
 					
 
 
@@ -2367,14 +3823,17 @@ void print_map(const MapType & m)
 							// 	}
 							// std::cout << "\n";
 							scale_logw += -std::numeric_limits<double>::infinity();
-						}else{
+						}
+						int scalediff = 0;
+						if (lmFovIdx >= 0)
+						{
 							int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
-							int scalediff = abs(predictedScale-c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave );
+							scalediff = abs(predictedScale-c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave );
 
-							scale_logw += 20-20.0*scalediff;
+							scale_logw += multiOctave() ? config.scaleLogWeight_ : config.scaleLogWeight_ * (1 - scalediff);
 						}
 						//int dist = ORBDescriptor::distance(lm.descriptor, c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx]);
-						double desclikelihood = lm.descriptor.likelihood(c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx] , c.poses_[k].descriptors_right[c.poses_[k].matches_left_to_right[nz].trainIdx]);
+						double desclikelihood = descLogLik(c.poses_[k], nz, lm, scalediff, false);
 
 						descriptor_logw += desclikelihood;
 						if (!std::isfinite(descriptor_logw)){
@@ -2393,22 +3852,51 @@ void print_map(const MapType & m)
 				}
 			}
 
+			if (visHMM())
+				continue;
+			if (multiOctave())
+			{
+				for (int lm = 0; lm < c.poses_[k].fov_.size(); lm++)
+				{
+					const double base = c.poses_[k].fov_pd[lm];
+					const int s = c.poses_[k].predicted_scales[lm];
+					int detected = 0;
+					for (auto r = c.DA_bimap_[k].right.equal_range(c.poses_[k].fov_[lm]); r.first != r.second; ++r.first)
+					{
+						int o = measOctave(c.poses_[k], r.first->second);
+						detected |= 1 << o;
+						pd_logw += logSlotPD(base, o - s);
+					}
+					if (c.landmarks_[c.poses_[k].fov_[lm] - c.landmarks_[0].id].numDetections_ > 0)
+						for (int o = std::max(0, s - 3); o <= std::min(c.poses_[k].mnScaleLevels - 1, s + 3); o++)
+							if (!(detected & (1 << o)))
+								pd_logw += logMissSlotPD(base, o - s);
+				}
+				continue;
+			}
 			for (int lm = 0; lm < c.poses_[k].fov_.size(); lm++)
 			{
 
 				if (c.DA_bimap_[k].right.count(c.poses_[k].fov_[lm]) > 0)
 				{
-					pd_logw += std::log(config.PD_);
+					pd_logw += std::log(fovPD(c.poses_[k], lm));
 				}
 				else
 				{
 					bool exists = c.landmarks_[c.poses_[k].fov_[lm] - c.landmarks_[0].id].numDetections_ > 0;
 					if (exists)
 					{
-						pd_logw += std::log(1 - config.PD_);
+						pd_logw += std::log(1 - fovPD(c.poses_[k], lm));
 					}
 				}
 			}
+		}
+		if (visHMM())
+		{
+			visPass(c, -1);
+			for (auto &lm : c.landmarks_)
+				if (lm.numDetections_ > 0)
+					pd_logw += lm.visLogLik_;
 		}
 		logw += pd_logw;
 		logw += kappa_logw;
@@ -2425,17 +3913,64 @@ void print_map(const MapType & m)
 			}
 		}
 		logw += lm_exist_w;
-		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate);
-		double det_logw = 0.0 ;// DET NOT IMPLEMENTED -0.5* c.linearSolver_->_determinant;
+		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate.read());
+		// Laplace term -0.5*log det(H). The Bayes tree is whitened, so H = R^T R and
+		// log det(H) = 2 * sum over cliques of log det(R_clique).
+		if (config.isamPersistentSharing_)
+		{
+			c.logDetH_ = c.isam->logDeterminant();
+		}
+		else
+		{
+			double logDetR = 0;
+			std::vector<gtsam::ISAM2::sharedClique> cliques(c.isam->roots().begin(), c.isam->roots().end());
+			while (!cliques.empty())
+			{
+				auto clique = cliques.back();
+				cliques.pop_back();
+				logDetR += clique->conditional()->logDeterminant();
+				cliques.insert(cliques.end(), clique->children.begin(), clique->children.end());
+			}
+			c.logDetH_ = 2 * logDetR;
+		}
+		// maxRelDepthSigma: gated landmarks are not in iSAM2, so add their residuals and Laplace term here, poses held fixed
+		int numGated = 0;
+		if (config.maxRelDepthSigma_ > 0)
+			for (auto &lm : c.landmarks_)
+			{
+				if (!lmGated(c, lm))
+					continue;
+				numGated++;
+				for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+				{
+					int k = *kIt;
+					for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
+					{
+						int nz = r.first->second;
+						auto &noise = stereoNoise(c.poses_[k], nz);
+						StereoMeasurementEdge f(c.poses_[k].stereo_points[nz], noise, k, lm.id, config.cam_params);
+						gtsam::Vector e = f.evaluateError(c.poses_[k].pose, lm.position, nullptr, nullptr);
+						chi_logw -= noise->loss(noise->squaredMahalanobisDistance(e));
+					}
+				}
+				double minDepth;
+				double det = landmarkInfo(c, lm, minDepth).determinant();
+				if (det > 0)
+					c.logDetH_ += std::log(det);
+			}
+		lmGatedLast_ = numGated;
+		double det_logw = -0.5 * c.logDetH_;
 
 		logw += chi_logw+det_logw;
-		 std::cout << termcolor::blue << "weight: " <<logw << " det_logw: " <<     det_logw  
+		 std::cout << termcolor::blue << "weight: " <<logw << " gated: " << numGated << " det_logw: " <<     det_logw
 		 	<< " pd_logw: " <<     pd_logw  << " kappa_logw: " <<     kappa_logw  
 			<< " info_logw: " <<     info_logw 
 			<< " lm_exist_w: " <<     lm_exist_w 
 			<< " descriptor_logw: " <<     descriptor_logw 
 			<< " scale_logw: " <<     scale_logw << "\n"      <<termcolor::reset <<"\n";
 		assert(!isnan(logw));
+		c.weightTerms_ = {{"pd", pd_logw}, {"kappa", kappa_logw}, {"info", info_logw}, {"descriptor", descriptor_logw}, {"scale", scale_logw},
+						  {"exist", lm_exist_w}, {"chi", chi_logw}, {"det", det_logw}};
 		c.prevLogWeight_ = c.logweight_;
 		c.logweight_ = logw;
 	}
@@ -2454,15 +3989,21 @@ void print_map(const MapType & m)
 		{
 			max_detection_time--;
 		}
-		for (int k = 1; k <= max_detection_time; k++)
+		if (config.imu_)
+			updateImuGraph(c, max_detection_time);
+		for (int k = 1; k <= max_detection_time && !config.imu_; k++)
 		{
-			auto it = c.odometry_indices.left.find(k-1);
-			if(c.poses_[k-1].isKeypose && c.poses_[k].isKeypose){
-				if (it == c.odometry_indices.left.end() ){
+			const auto &odoLeft = c.odometry_indices.read().left;
+			auto it = odoLeft.find(k-1);
+			bool allKeyposes = true;
+			for (auto key : c.odometries_[k-1]->keys())
+				allKeyposes = allKeyposes && c.poses_[key].isKeypose;
+			if(allKeyposes){
+				if (it == odoLeft.end() ){
 					c.new_edges.push_back(c.odometries_[k-1]);
 				}
 			}else{
-				if (it != c.odometry_indices.left.end() ){
+				if (it != odoLeft.end() ){
 					c.removed_edges.push_back(it->second);
 				}
 			}
@@ -2470,10 +4011,14 @@ void print_map(const MapType & m)
 		}
 
 
+		const bool gate = config.maxRelDepthSigma_ > 0;
+		if (gate)
+			updateLmGate(c);
+
 		for (int k = 0; k <= max_detection_time; k++)
 		{
 			// odometries
-			
+
 			if (!c.poses_[k].isKeypose){
 				continue;
 			}
@@ -2481,88 +4026,65 @@ void print_map(const MapType & m)
 			for (auto iter = c.DA_bimap_[k].left.begin(), iend = c.DA_bimap_[k].left.end(); iter != iend;
 			 ++iter)
 			{
-			
+				if (gate && !c.lmInGraph[iter->second - c.landmarks_[0].id])
+					continue;
+
 				if (c.poses_[k].Z_[iter->first]){
 					if (c.poses_[k].Z_[iter->first]->key2() == iter->second){
 						// measurement found , it should have an index
-
-						std::array<int , 3> association = {k , iter->first , iter->second };
-
-						auto it_index_left  = c.landmark_edge_indices.left.find(association);
-						auto found_index = it_index_left->second;
-						assert(it_index_left !=c.landmark_edge_indices.left.end() );
-						
+						int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
+						assert(found_index >= 0);
+						(void)found_index;
 					}else{
-
-						
-						c.poses_[k].Z_[iter->first] = boost::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], config.stereo_noise, k, iter->second , config.cam_params);
+						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
+							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 
 						//measurement not found , it should not have an index
-						std::array<int , 3> association = {k , iter->first , iter->second };
-
-						auto it_index_left  = c.landmark_edge_indices.left.find(association);
-						auto found_index = it_index_left->second;
-						assert(it_index_left ==c.landmark_edge_indices.left.end() );
-						
+						assert(c.landmark_edge_indices.findLeft(k, iter->first, iter->second) < 0);
 					}
 				}else{
-
-
 					//measurement not found , it should not have an index
-					std::array<int , 3> association = {k , iter->first , iter->second };
-
-					auto it_index_left  = c.landmark_edge_indices.left.find(association);
-					auto found_index = it_index_left->second;
-					if (it_index_left != c.landmark_edge_indices.left.end()){
-						c.poses_[k].Z_[iter->first] = boost::dynamic_pointer_cast<StereoMeasurementEdge>(c.isam->getFactorsUnsafe()[found_index] );
+					int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
+					if (found_index >= 0){
+						c.poses_[k].Z_[iter->first] = std::dynamic_pointer_cast<StereoMeasurementEdge>(c.isam->getFactorsUnsafe()[found_index] );
 					}else{
-						c.poses_[k].Z_[iter->first] = boost::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], config.stereo_noise, k, iter->second , config.cam_params);
+						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
+							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
-
 					}
-					
-
 				}
 				
 
 			}
 		}
 
-		for (auto it: c.landmark_edge_indices.left){
-			
-			int k = it.first[0];
-			int nz = it.first[1];
-			int lmid = it.first[2];
-
+		c.landmark_edge_indices.forEach([&](int k, int nz, int lmid, int factorIdx){
 			auto bimap_it = c.DA_bimap_[k].left.find(nz);
 
-			if (bimap_it ==  c.DA_bimap_[k].left.end() || !c.poses_[k].isKeypose ){
-				c.poses_[k].Z_[nz] = NULL; 
-				c.removed_edges.push_back(it.second);
+			if (bimap_it == c.DA_bimap_[k].left.end() || !c.poses_[k].isKeypose || (gate && !c.lmInGraph[lmid - c.landmarks_[0].id])){
+				c.poses_[k].Z_[nz] = NULL;
+				c.removed_edges.push_back(factorIdx);
 			}else{
 				if(bimap_it->second != lmid){
-					if (c.poses_[k].Z_[nz]->keys()[1] == lmid){
-						c.poses_[k].Z_[nz] = NULL; 
-
+					// Z_ is empty when the measurement moved to a gated landmark after Z_ was reset
+					if (!c.poses_[k].Z_[nz] || c.poses_[k].Z_[nz]->keys()[1] == lmid){
+						c.poses_[k].Z_[nz] = NULL;
 					}else{
 						assert(c.poses_[k].Z_[nz]->keys()[1] == bimap_it->second);
 					}
-					c.removed_edges.push_back(it.second);
+					c.removed_edges.push_back(factorIdx);
 				}
 			}
-			
-		}
+		});
 
 
 
 		
-		
+		const auto &curEst = c.current_estimate.read();
 		for (int k = 0; k <= max_detection_time; k++)
 		{
-			if (!c.current_estimate.exists(k) ){
+			if (!curEst.exists(k) ){
 				c.new_nodes.insert(k,c.poses_[k].pose);
 			}
 
@@ -2570,9 +4092,9 @@ void print_map(const MapType & m)
 		}
 
 		for(auto &lm: c.landmarks_){
-			if (lm.numDetections_ > 0 ){
-				
-				if (!c.current_estimate.exists(lm.id)){
+			if (lm.numDetections_ > 0 && !lmGated(c, lm)){
+
+				if (!curEst.exists(lm.id)){
 					c.new_nodes.insert(lm.id, lm.position);
 				}
 			}
@@ -2666,12 +4188,20 @@ void print_map(const MapType & m)
 			assert(found);
 			int numdet=0;
 			for(int k=0;k< maxpose_;k++){
-				auto it = c.DA_bimap_[k].right.find(lm.id);
-				if (it != c.DA_bimap_[k].right.end()){
-					numdet++;
-					assert(lm.is_detected.count(k) == 1);
-				}else{
-					assert(lm.is_detected.count(k)==0);
+				int n = c.DA_bimap_[k].right.count(lm.id);
+				numdet += n;
+				assert(lm.is_detected.count(k) == n);
+				assert(n <= 1 || multiOctave());
+				if (n > 1)
+				{
+					// at most one measurement per octave
+					int seen = 0;
+					for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
+					{
+						int bit = 1 << measOctave(c.poses_[k], r.first->second);
+						assert(!(seen & bit));
+						seen |= bit;
+					}
 				}
 			}
 			assert(numdet==lm.numDetections_);
@@ -2694,6 +4224,33 @@ void print_map(const MapType & m)
 		threadnum = omp_get_thread_num();
 #endif
 
+		// Candidate (k, nz) entries of each landmark in DAProbs_, in (k, nz) order. Built on the
+		// first birth so each birth reads its own entries instead of scanning every candidate list.
+		struct BirthCandidate { int k, nz; double l, l0; };
+		std::vector<int> candidateStart;
+		std::vector<BirthCandidate> candidates;
+		auto buildCandidates = [&]() {
+			const int lmId0 = c.landmarks_[0].id;
+			candidateStart.assign(c.landmarks_.size() + 1, 0);
+			for (int k = minpose_; k < maxpose_; k++)
+				for (auto &probs : c.DAProbs_[k])
+					for (int a = 0; a < probs.i.size(); a++)
+						if (probs.i[a] >= 0)
+							candidateStart[probs.i[a] - lmId0 + 1]++;
+			for (int i = 0; i < c.landmarks_.size(); i++)
+				candidateStart[i + 1] += candidateStart[i];
+			candidates.resize(candidateStart.back());
+			std::vector<int> fill(candidateStart.begin(), candidateStart.end() - 1);
+			for (int k = minpose_; k < maxpose_; k++)
+				for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+				{
+					auto &probs = c.DAProbs_[k][nz];
+					for (int a = 0; a < probs.i.size(); a++)
+						if (probs.i[a] >= 0)
+							candidates[fill[probs.i[a] - lmId0]++] = {k, nz, probs.l[a], probs.l[0]};
+				}
+		};
+
 		for (int i = 0; i < c.landmarks_.size(); i++)
 		{
 			auto &lm=c.landmarks_[i];
@@ -2711,47 +4268,55 @@ void print_map(const MapType & m)
 			//
 			//c.landmarksInitProb_[i] = c.landmarksInitProb_[i] / (c.landmarks_[i].numFoV_ * config.PD_);
 			//c.landmarksInitProb_[i] =-(numdet)*config.logKappa_ +c.landmarksInitProb_[i]+ config.logExistenceOdds;
-			c.landmarksInitProb_[i] += std::log(1 - config.PD_) *lm.numFoV_; 
+			c.landmarksInitProb_[i] += lmLogMiss(lm);
 			double aux= exp(c.landmarksInitProb_[i] );
 			double p = aux/(1+aux);
 			if (p > uni_dist(randomGenerators_[threadnum]))
 			{
 				// reset all associations to false alarms
-				expectedWeightChange += (config.logKappa_ + (1 - config.PD_)) * c.landmarks_[i].numFoV_;
+				expectedWeightChange += lmLogMiss(lm);
 				//int numdet = 0;
-				for (int k = minpose_; k < maxpose_; k++)
+				if (candidateStart.empty())
+					buildCandidates();
+				double birthL = std::numeric_limits<double>::quiet_NaN();
+				for (int e = candidateStart[i], eEnd = candidateStart[i + 1]; e < eEnd;)
 				{
+					int k = candidates[e].k;
 					if ( k == lm.birthPose->id ){
+						for (; e < eEnd && candidates[e].k == k; e++)
+							if (candidates[e].nz == lm.birthMatch)
+								birthL = candidates[e].l;
 						continue;
 					}
-					double maxl = -std::numeric_limits<double>::infinity();
-					int max_nz = -5;
-					for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+					// best free measurement per octave slot (a single slot unless multiOctave)
+					const int numSlots = multiOctave() ? c.poses_[k].mnScaleLevels : 1;
+					double maxl[16];
+					int max_nz[16];
+					std::fill(maxl, maxl + numSlots, -std::numeric_limits<double>::infinity());
+					std::fill(max_nz, max_nz + numSlots, -5);
+					for (; e < eEnd && candidates[e].k == k; e++)
 					{
+						auto &cand = candidates[e];
 						// if measurement is associated, continue
-						auto it = c.DA_bimap_[k].left.find(nz);
+						auto it = c.DA_bimap_[k].left.find(cand.nz);
 						if (it != c.DA_bimap_[k].left.end())
 						{
 							continue;
 						}
-						for (int a = 0; a < c.DAProbs_[k][nz].i.size(); a++)
+						int slot = multiOctave() ? measOctave(c.poses_[k], cand.nz) : 0;
+						if (cand.l > cand.l0 && cand.l > maxl[slot])
 						{
-							if (c.DAProbs_[k][nz].i[a] == c.landmarks_[i].id)
-							{
-								if (c.DAProbs_[k][nz].l[a] > c.DAProbs_[k][nz].l[0] && c.DAProbs_[k][nz].l[a] > maxl)
-								{
-									maxl = c.DAProbs_[k][nz].l[a];
-									max_nz = nz;
-								}
-							}
+							maxl[slot] = cand.l;
+							max_nz[slot] = cand.nz;
 						}
 					}
-					if (max_nz>=0){
-						c.DA_bimap_[k].insert( {max_nz, c.landmarks_[i].id});
-						expectedWeightChange += maxl - config.logKappa_;
-						c.landmarks_[i].numDetections_++;
-						c.landmarks_[i].is_detected.insert(k);
-					}
+					for (int slot = 0; slot < numSlots; slot++)
+						if (max_nz[slot]>=0){
+							c.DA_bimap_[k].insert( {max_nz[slot], c.landmarks_[i].id});
+							expectedWeightChange += maxl[slot] - config.logKappa_;
+							c.landmarks_[i].numDetections_++;
+							c.landmarks_[i].is_detected.insert(k);
+						}
 
 				}
 
@@ -2761,7 +4326,7 @@ void print_map(const MapType & m)
 				auto birth_it2 = c.DA_bimap_[kbirth].right.find(lm.id); 
 
 				if (birth_it2 == c.DA_bimap_[kbirth].right.end()){
-					if(lm.numDetections_== lm.numFoV_){
+					if(!multiOctave() && lm.numDetections_== lm.numFoV_){
 						std::cout << termcolor::red << "adding imposssible det_:\n" << termcolor::reset;
 						printDA(c);
 						assert(0);
@@ -2771,6 +4336,8 @@ void print_map(const MapType & m)
 					lm.numDetections_++;
 					lm.is_detected.insert(kbirth);
 					assert(lm.numDetections_ == lm.is_detected.size() );
+					if (std::isfinite(birthL))
+						expectedWeightChange += birthL - config.logKappa_;
 				}else{
 					assert(0);
 				}
@@ -2800,107 +4367,586 @@ void print_map(const MapType & m)
 
 	inline double VectorGLMBSLAM6D::mergeLM(VectorGLMBComponent6D &c)
 	{
-		double expectedWeightChange = 0;
 		int threadnum = 0;
 #ifdef _OPENMP
 		threadnum = omp_get_thread_num();
 #endif
-
-		
-		if (c.tomerge_.size() == 0)
-		{
-			std::cout << termcolor::blue << "no jumps so no merge \n"
-					  << termcolor::reset;
+		if (c.tomerge_.empty())
 			return 0;
-		}
-		int nummerge=1;
-		
-		//std::cout  << termcolor::red << "nummerge: " << nummerge << "\n" << termcolor::reset;
-		for(int i=0; i< nummerge ; i++){
-
-		if (c.tomerge_.size() == 0)
-			{
-				return 0;
-			}
-
 		boost::uniform_int<> random_pair(0, c.tomerge_.size() - 1);
-
-		int rp = random_pair(rfs::randomGenerators_[threadnum]);
-		int todelete = c.tomerge_[rp].first;
-
-		int toAddMeasurements = c.tomerge_[rp].second;
-
-		
-
-		if (c.landmarks_[toAddMeasurements - c.landmarks_[0].id].numDetections_ <  c.landmarks_[todelete - c.landmarks_[0].id].numDetections_ ){
-			todelete = c.tomerge_[rp].second;
-			toAddMeasurements = c.tomerge_[rp].first;
+		auto pair = c.tomerge_[random_pair(rfs::randomGenerators_[threadnum])];
+		c.tomerge_.clear();
+		auto *del = &c.landmarks_[pair.first - c.landmarks_[0].id];
+		auto *add = &c.landmarks_[pair.second - c.landmarks_[0].id];
+		if (add->numDetections_ < del->numDetections_)
+			std::swap(del, add);
+		MergeDiag *diag = config.mergeLog_ ? &mergeDiag_[&c - components_.data()] : nullptr;
+		if (diag)
+			diag->del = del->id, diag->add = add->id, diag->delDet = del->numDetections_, diag->addDet = add->numDetections_, diag->status = 2;
+		if (del->numDetections_ == 0)
+			return 0;
+		std::vector<std::pair<int, int>> moves;
+		for (auto kIt = del->is_detected.begin(); kIt != del->is_detected.end(); kIt = del->is_detected.upper_bound(*kIt))
+			for (auto r = c.DA_bimap_[*kIt].right.equal_range(del->id); r.first != r.second; ++r.first)
+				moves.push_back({*kIt, r.first->second});
+		if (diag)
+		{
+			diag->nMoves = moves.size();
+			for (auto [k, nz] : moves)
+			{
+				bool clash = false;
+				for (auto r = c.DA_bimap_[k].right.equal_range(add->id); r.first != r.second; ++r.first)
+					clash = clash || !multiOctave() || measOctave(c.poses_[k], r.first->second) == measOctave(c.poses_[k], nz);
+				diag->nClash += clash;
+				diag->nNotCand += !clash && !isCandidate(c, k, nz, add->id);
+			}
 		}
-		 auto &del_lm = c.landmarks_[todelete - c.landmarks_[0].id];
-		 auto &add_lm = c.landmarks_[toAddMeasurements - c.landmarks_[0].id];
-		 if (del_lm.numDetections_ ==0 ){
-			continue;
-		 }
+		bool merged = moveDetections(c, *del, *add, moves);
+		if (diag)
+			diag->status = merged;
+		if (merged)
+		{
+#pragma omp atomic
+			mergeCount_++;
+		}
+		checkNumDet(c);
+		return 0;
+	}
 
+	inline double VectorGLMBSLAM6D::splitLM(VectorGLMBComponent6D &c)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const int lmId0 = c.landmarks_[0].id;
+		boost::uniform_int<> random_k(daMinpose_, maxpose_ - 1);
+		for (int tries = 0; tries < 20; tries++)
+		{
+			int k = random_k(rfs::randomGenerators_[threadnum]);
+			auto &bm = c.DA_bimap_[k];
+			if (bm.empty())
+				continue;
+			boost::uniform_int<> random_nz(0, bm.size() - 1);
+			auto it = bm.left.begin();
+			std::advance(it, random_nz(rfs::randomGenerators_[threadnum]));
+			int nz = it->first;
+			auto &src = c.landmarks_[it->second - lmId0];
+			int dstId = c.poses_[k].initial_lm_id[nz];
+			if (dstId < 0 || dstId == src.id || c.landmarks_[dstId - lmId0].numDetections_ > 0)
+				continue;
+			int octave = measOctave(c.poses_[k], nz);
+			std::vector<std::pair<int, int>> moves;
+			for (auto kIt = src.is_detected.begin(); kIt != src.is_detected.end(); kIt = src.is_detected.upper_bound(*kIt))
+				for (auto r = c.DA_bimap_[*kIt].right.equal_range(src.id); r.first != r.second; ++r.first)
+					if (measOctave(c.poses_[*kIt], r.first->second) == octave)
+						moves.push_back({*kIt, r.first->second});
+			if (moves.size() == src.numDetections_)
+				continue;
+			if (moveDetections(c, src, c.landmarks_[dstId - lmId0], moves))
+			{
+#pragma omp atomic
+				splitCount_++;
+				break;
+			}
+		}
+		checkNumDet(c);
+		return 0;
+	}
+
+	inline void VectorGLMBSLAM6D::mergeMH(VectorGLMBComponent6D &c)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const double r = config.mergeMHRadius_;
+		auto cell = [&](const gtsam::Point3 &p) { return Eigen::Vector3i((p / r).array().floor().cast<int>()); };
+		auto key = [](const Eigen::Vector3i &v) { return (int64_t(v.x() & 0x1fffff) << 42) | (int64_t(v.y() & 0x1fffff) << 21) | int64_t(v.z() & 0x1fffff); };
+		std::unordered_map<int64_t, std::vector<int>> grid;
+		for (int i = 0; i < c.landmarks_.size(); i++)
+			if (c.landmarks_[i].numDetections_ > 0)
+				grid[key(cell(c.landmarks_[i].position))].push_back(i);
+		std::vector<std::pair<int, int>> pairs;
+		for (int i = 0; i < c.landmarks_.size(); i++)
+		{
+			auto &a = c.landmarks_[i];
+			if (a.numDetections_ == 0)
+				continue;
+			Eigen::Vector3i ci = cell(a.position);
+			for (int dx = -1; dx <= 1; dx++)
+				for (int dy = -1; dy <= 1; dy++)
+					for (int dz = -1; dz <= 1; dz++)
+					{
+						auto g = grid.find(key(ci + Eigen::Vector3i(dx, dy, dz)));
+						if (g == grid.end())
+							continue;
+						for (int j : g->second)
+							if (j > i && (c.landmarks_[j].position - a.position).norm() < r &&
+								ORBDescriptor::distance(a.descriptor, c.landmarks_[j].descriptor) <= config.mergeMHMaxBits_)
+								pairs.push_back({i, j});
+					}
+		}
+		std::shuffle(pairs.begin(), pairs.end(), rfs::randomGenerators_[threadnum]);
+		std::vector<char> touched(c.landmarks_.size(), 0);
+		int tries = 0;
+		for (auto [i, j] : pairs)
+		{
+			if (tries >= config.mergeMHTries_)
+				break;
+			if (touched[i] || touched[j])
+				continue;
+			auto *src = &c.landmarks_[i], *dst = &c.landmarks_[j];
+			if (dst->numDetections_ < src->numDetections_)
+				std::swap(src, dst);
+			tries++;
+			if (tryMergeMH(c, src, dst))
+				touched[i] = touched[j] = 1;
+		}
+#pragma omp atomic
+		mergeMHTried_ += tries;
+		checkNumDet(c);
+	}
+
+	inline bool VectorGLMBSLAM6D::tryMergeMH(VectorGLMBComponent6D &c, OrbslamMapPoint *src, OrbslamMapPoint *dst)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const int lmId0 = c.landmarks_[0].id;
+		std::vector<std::pair<int, int>> moves;
+		for (auto kIt = src->is_detected.begin(); kIt != src->is_detected.end(); kIt = src->is_detected.upper_bound(*kIt))
+		{
+			auto &fov = c.poses_[*kIt].fov_;
+			if (*kIt < daMinpose_ || *kIt >= maxpose_ || std::find(fov.begin(), fov.end(), dst->id) == fov.end())
+				return false;
+			for (auto r = c.DA_bimap_[*kIt].right.equal_range(src->id); r.first != r.second; ++r.first)
+				moves.push_back({*kIt, r.first->second});
+		}
+		auto total = [](const LmTerms &t) { return t.info + t.desc + t.scale + t.pd + t.miss + t.exist + t.chi + t.det; };
+		LmTerms pre = lmTerms(c, *src);
+		pre += lmTerms(c, *dst);
+
+		const auto srcDet = src->is_detected, dstDet = dst->is_detected;
+		const int srcN = src->numDetections_, dstN = dst->numDetections_;
+		const gtsam::Point3 dstPos = dst->position;
+		const auto dstScaleDesc = dst->scaleDesc;
+		const double dstRef = dst->mfScaleRefDistance;
+		const bool dstBirthDesc = dst->hasBirthDesc_;
+
+		moveDetections(c, *src, *dst, moves, true);
+		const int dropped = dstN + srcN - dst->numDetections_;
+		refitPosition(c, *dst);
+		if (config.scaleDescriptors_)
+			rebuildScaleDesc(c, *dst);
+		std::vector<std::tuple<int, int, int>> scales; // k, fov index, previous predicted scale
 		for (int k = 0; k < maxpose_; k++)
 		{
-			auto it = c.DA_bimap_[k].right.find(todelete);
-			auto itadd = c.DA_bimap_[k].right.find(toAddMeasurements);
-
-			if (it != c.DA_bimap_[k].right.end())
-			{
-				if (itadd != c.DA_bimap_[k].right.end()){
-					c.DA_bimap_[k].right.erase(it);
-					c.landmarks_[todelete - c.landmarks_[0].id].numDetections_--;
-					c.landmarks_[todelete - c.landmarks_[0].id].is_detected.erase(k);
-					
-					assert(c.landmarks_[todelete - c.landmarks_[0].id].numDetections_ >= 0);
-					continue;
-				}
-
-				// for (int l = 0; l < c.DAProbs_[k][it->second].i.size(); l++)
-				// {
-				// 	if (c.DAProbs_[k][it->second].i[l] == it->first)
-				// 	{
-
-				// 		expectedWeightChange -= c.DAProbs_[k][it->second].l[l];
-				// 		break;
-				// 	}
-				// }
-				c.landmarks_[todelete - c.landmarks_[0].id].numDetections_--;
-				c.landmarks_[todelete - c.landmarks_[0].id].is_detected.erase(k);
-				assert(c.landmarks_[todelete - c.landmarks_[0].id].numDetections_ == c.landmarks_[todelete - c.landmarks_[0].id].is_detected.size());
-				assert(c.landmarks_[todelete - c.landmarks_[0].id].numDetections_ >= 0);
-				c.landmarks_[toAddMeasurements - c.landmarks_[0].id].numDetections_++;
-				c.landmarks_[toAddMeasurements - c.landmarks_[0].id].is_detected.insert(k);
-
-				assert( c.landmarks_[toAddMeasurements - c.landmarks_[0].id].numDetections_ == c.landmarks_[toAddMeasurements - c.landmarks_[0].id].is_detected.size());
-
-
-				bool result = c.DA_bimap_[k].right.replace_key(it, toAddMeasurements);
-				if (!result){
-
-					std::cerr << termcolor::red  << "key not replaced\n"<< termcolor::reset;
-				}
-			}
+			auto &pose = c.poses_[k];
+			auto f = std::find(pose.fov_.begin(), pose.fov_.end(), dst->id);
+			if (f == pose.fov_.end())
+				continue;
+			int fi = f - pose.fov_.begin();
+			scales.push_back({k, fi, pose.predicted_scales[fi]});
+			pose.predicted_scales[fi] = associatedScale(c, k, dst->id - lmId0);
 		}
-		if (c.landmarks_[todelete - c.landmarks_[0].id].numDetections_ != 0)
+		const double dw = total(lmTerms(c, *dst)) - total(pre) + config.logKappa_ * dropped;
+		boost::uniform_real<> uni(0, 1);
+		if (std::log(uni(rfs::randomGenerators_[threadnum])) < dw)
 		{
-			std::cerr << "landmark  numDetections_ not zero"
-					  << c.landmarks_[todelete - c.landmarks_[0].id].numDetections_
-					  << "\n";
+#pragma omp atomic
+			mergeMHAccepted_++;
+			return true;
 		}
+		for (auto [k, nz] : moves)
+		{
+			auto it = c.DA_bimap_[k].left.find(nz);
+			if (it == c.DA_bimap_[k].left.end())
+				c.DA_bimap_[k].insert({nz, src->id});
+			else
+				c.DA_bimap_[k].left.replace_data(it, src->id);
+		}
+		src->is_detected = srcDet, dst->is_detected = dstDet;
+		src->numDetections_ = srcN, dst->numDetections_ = dstN;
+		dst->position = dstPos, dst->scaleDesc = dstScaleDesc, dst->mfScaleRefDistance = dstRef, dst->hasBirthDesc_ = dstBirthDesc;
+		for (auto [k, fi, s] : scales)
+			c.poses_[k].predicted_scales[fi] = s;
+		return false;
+	}
 
-		for (int n=0; n <c.tomerge_.size(); n++){
-			if (c.tomerge_[n].first == todelete || c.tomerge_[n].second == todelete || c.tomerge_[n].first == toAddMeasurements || c.tomerge_[n].second == toAddMeasurements){
-				c.tomerge_[n] = c.tomerge_[c.tomerge_.size()-1];
-				c.tomerge_.pop_back();
+	inline double VectorGLMBSLAM6D::mergeTwins(VectorGLMBComponent6D &c)
+	{
+		int threadnum = 0;
+#ifdef _OPENMP
+		threadnum = omp_get_thread_num();
+#endif
+		const int lmId0 = c.landmarks_[0].id;
+		boost::uniform_int<> random_k(daMinpose_, maxpose_ - 1);
+		boost::uniform_real<> uni(0, 1);
+		std::vector<std::pair<int, int>> twins, moves; // twins: measurement pairs (nz, nz)
+		for (int tries = 0; tries < 20; tries++)
+		{
+			int k = random_k(rfs::randomGenerators_[threadnum]);
+			auto &pose = c.poses_[k];
+			auto &bm = c.DA_bimap_[k];
+			twins.clear();
+			for (auto a = bm.left.begin(); a != bm.left.end(); ++a)
+				for (auto b = std::next(a); b != bm.left.end(); ++b)
+				{
+					int dO = std::abs(measOctave(pose, a->first) - measOctave(pose, b->first));
+					if (a->second == b->second || dO == 0 || (pose.stereo_points[a->first] - pose.stereo_points[b->first]).vector().norm() > 3)
+						continue;
+					auto &ma = pose.matches_left_to_right[a->first], &mb = pose.matches_left_to_right[b->first];
+					double d = ORBDescriptor::distance(pose.descriptors_left[ma.queryIdx], pose.descriptors_left[mb.queryIdx]) + ORBDescriptor::distance(pose.descriptors_right[ma.trainIdx], pose.descriptors_right[mb.trainIdx]);
+					if (d <= config.mergeTwinMaxBits_[std::min(dO, 3) - 1])
+						twins.push_back({a->first, b->first});
+				}
+			if (twins.empty())
+				continue;
+			if (config.mergeTwinAll_)
+				std::shuffle(twins.begin(), twins.end(), rfs::randomGenerators_[threadnum]);
+			else
+			{
+				boost::uniform_int<> random_pair(0, twins.size() - 1);
+				twins = {twins[random_pair(rfs::randomGenerators_[threadnum])]};
+			}
+			bool merged = false;
+			for (auto [nzA, nzB] : twins)
+			{
+				if (config.mergeTwinAll_ && uni(rfs::randomGenerators_[threadnum]) >= config.mergeTwinProb_)
+					continue;
+				// earlier merges in this frame may have moved or dropped either measurement
+				auto ia = bm.left.find(nzA), ib = bm.left.find(nzB);
+				if (ia == bm.left.end() || ib == bm.left.end() || ia->second == ib->second)
+					continue;
+				auto *src = &c.landmarks_[ia->second - lmId0];
+				auto *dst = &c.landmarks_[ib->second - lmId0];
+				if (dst->numDetections_ < src->numDetections_)
+					std::swap(src, dst);
+				moves.clear();
+				for (auto kIt = src->is_detected.begin(); kIt != src->is_detected.end(); kIt = src->is_detected.upper_bound(*kIt))
+					for (auto r = c.DA_bimap_[*kIt].right.equal_range(src->id); r.first != r.second; ++r.first)
+						moves.push_back({*kIt, r.first->second});
+				TwinDiag diag{src->id, dst->id, (int)moves.size(), dst->numDetections_};
+				if (config.twinDiag_)
+				{
+					diag.pre = lmTerms(c, *src);
+					diag.pre += lmTerms(c, *dst);
+				}
+				if (!moveDetections(c, *src, *dst, moves, true))
+					continue;
+				merged = true;
+				diag.nClash = diag.nMoves - (dst->numDetections_ - diag.nClash);
+				if (config.scaleDescriptors_)
+					rebuildScaleDesc(c, *dst);
+				if (config.twinDiag_)
+				{
+					diag.post = lmTerms(c, *src);
+					diag.post += lmTerms(c, *dst);
+					twinDiag_[&c - components_.data()].push_back(diag);
+				}
+#pragma omp atomic
+				mergeTwinCount_++;
+			}
+			if (merged)
+				break;
+		}
+		checkNumDet(c);
+		return 0;
+	}
+
+	inline void VectorGLMBSLAM6D::visPass(VectorGLMBComponent6D &c, int wmin)
+	{
+		const int nlm = c.landmarks_.size(), lmId0 = c.landmarks_[0].id;
+		const double a = config.visHMM_[0], b = config.visHMM_[1];
+		const double init = config.visInit_ >= 0 ? config.visInit_ : b / (1 - a + b);
+		const bool window = wmin >= 0;
+		std::call_once(visOnce_, [&] { visBuildTables(c.poses_[0].mnScaleLevels, c.poses_.size()); });
+		// forward: filtered P(visible) of each landmark at its latest FoV entry, as associated (D) and with all misses (M);
+		// track likelihoods are running products of the normalizers, folded into logs before they underflow
+		thread_local std::vector<double> alphaD, alphaM, prodD, prodM, muV, muO;
+		thread_local std::vector<int> lastK;
+		thread_local std::vector<std::vector<std::array<double, 3>>> win; // window entries: predicted P(visible), emissions
+		alphaD.assign(nlm, 0);
+		alphaM.assign(nlm, 0);
+		prodD.assign(nlm, 1);
+		prodM.assign(nlm, 1);
+		lastK.assign(nlm, -1);
+		for (auto &lm : c.landmarks_)
+			lm.visLogLik_ = lm.visLogMiss_ = 0;
+		if (window && win.size() < maxpose_ - wmin)
+			win.resize(maxpose_ - wmin);
+		constexpr double fold = 1e-250;
+		for (int k = 0; k < maxpose_; k++)
+		{
+			auto &pose = c.poses_[k];
+			const bool inWin = window && k >= wmin;
+			if (inWin)
+			{
+				pose.fov_abin.resize(pose.fov_.size());
+				pose.fov_rho.resize(pose.fov_.size());
+				win[k - wmin].resize(pose.fov_.size());
+			}
+			for (int f = 0; f < pose.fov_.size(); f++)
+			{
+				const int i = pose.fov_[f] - lmId0;
+				auto &lm = c.landmarks_[i];
+				const int abin = visAngleBin(pose, lm);
+				double ev, eo, mv, mo;
+				visEmission(c, k, f, abin, true, mv, mo);
+				if (lm.numDetections_ > 0 && lm.is_detected.find(k) != lm.is_detected.end())
+					visEmission(c, k, f, abin, false, ev, eo);
+				else
+					ev = mv, eo = mo;
+				double pD = init, pM = init;
+				if (lastK[i] >= 0)
+				{
+					auto [vv, ov] = visTrans(k - lastK[i]);
+					pD = alphaD[i] * vv + (1 - alphaD[i]) * ov;
+					pM = alphaM[i] * vv + (1 - alphaM[i]) * ov;
+				}
+				double nv = pD * ev, z = nv + (1 - pD) * eo;
+				alphaD[i] = nv / z;
+				if ((prodD[i] *= z) < fold)
+					lm.visLogLik_ += std::log(prodD[i]), prodD[i] = 1;
+				nv = pM * mv, z = nv + (1 - pM) * mo;
+				alphaM[i] = nv / z;
+				if ((prodM[i] *= z) < fold)
+					lm.visLogMiss_ += std::log(prodM[i]), prodM[i] = 1;
+				lastK[i] = k;
+				if (inWin)
+				{
+					pose.fov_abin[f] = abin;
+					win[k - wmin][f] = {pD, ev, eo};
+				}
 			}
 		}
+		for (int i = 0; i < nlm; i++)
+		{
+			c.landmarks_[i].visLogLik_ += std::log(prodD[i]);
+			c.landmarks_[i].visLogMiss_ += std::log(prodM[i]);
 		}
-		c.tomerge_.clear();
-		checkNumDet(c);
-		return expectedWeightChange;
+		if (!window)
+			return;
+		// backward over the window: mu = emission times backward message at the landmark's next FoV entry, rescaled
+		muV.assign(nlm, 1);
+		muO.assign(nlm, 1);
+		lastK.assign(nlm, -1);
+		for (int k = maxpose_ - 1; k >= wmin; k--)
+		{
+			auto &pose = c.poses_[k];
+			for (int f = 0; f < pose.fov_.size(); f++)
+			{
+				const int i = pose.fov_[f] - lmId0;
+				double bv = 1, bo = 1;
+				if (lastK[i] >= 0)
+				{
+					auto [vv, ov] = visTrans(lastK[i] - k);
+					bv = vv * muV[i] + (1 - vv) * muO[i];
+					bo = ov * muV[i] + (1 - ov) * muO[i];
+				}
+				auto &w = win[k - wmin][f];
+				pose.fov_rho[f] = w[0] * bv / (w[0] * bv + (1 - w[0]) * bo);
+				double v = w[1] * bv, o = w[2] * bo, s = v + o;
+				muV[i] = v / s;
+				muO[i] = o / s;
+				lastK[i] = k;
+			}
+		}
+	}
+
+	inline void VectorGLMBSLAM6D::refitPosition(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
+	{
+		for (int iter = 0; iter < 10 && lm.numDetections_ > 0; iter++)
+		{
+			Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+			Eigen::Vector3d g = Eigen::Vector3d::Zero();
+			for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+				for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
+				{
+					StereoMeasurementEdge e(c.poses_[*kIt].stereo_points[r.first->second], config.stereo_noise, *kIt, lm.id, config.cam_params);
+					const double si = stereoInfoScale(measOctave(c.poses_[*kIt], r.first->second));
+					gtsam::Matrix J;
+					gtsam::Vector res;
+					try
+					{
+						res = e.evaluateError(c.poses_[*kIt].pose, lm.position, nullptr, &J);
+					}
+					catch (const gtsam::StereoCheiralityException &)
+					{
+						continue;
+					}
+					double w = config.stereo_noise->robust()->weight(std::sqrt(si * res.dot(config.stereoInfo_ * res))) * si;
+					H += w * J.transpose() * config.stereoInfo_ * J;
+					g += w * J.transpose() * config.stereoInfo_ * res;
+				}
+			if (H.determinant() <= 0)
+				break;
+			lm.position = lm.position - H.ldlt().solve(g);
+		}
+	}
+
+	inline VectorGLMBSLAM6D::LmTerms VectorGLMBSLAM6D::lmTerms(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
+	{
+		LmTerms t;
+		const double info = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
+		// refit the position with poses fixed, so pre and post are compared at their own optimum
+		const gtsam::Point3 saved = lm.position;
+		refitPosition(c, lm);
+		for (int k = 0; k < c.poses_.size(); k++)
+		{
+			auto &pose = c.poses_[k];
+			if (!pose.isKeypose)
+				continue;
+			auto f = std::find(pose.fov_.begin(), pose.fov_.end(), lm.id);
+			if (f == pose.fov_.end())
+				continue;
+			int fi = f - pose.fov_.begin();
+			int s = pose.predicted_scales[fi];
+			int detected = 0;
+			for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
+			{
+				int nz = r.first->second;
+				int o = measOctave(pose, nz);
+				int scalediff = std::abs(s - o);
+				t.n++;
+				t.info += info + 0.5 * stereoOctaveLogDet(o);
+				t.scale += multiOctave() ? config.scaleLogWeight_ : config.scaleLogWeight_ * (1 - scalediff);
+				t.desc += descLogLik(pose, nz, lm, scalediff, false);
+				auto &noise = config.stereoNoiseOct_[o];
+				StereoMeasurementEdge e(pose.stereo_points[nz], noise, k, lm.id, config.cam_params);
+				t.chi -= noise->loss(noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
+				if (multiOctave())
+				{
+					detected |= 1 << o;
+					t.pd += logSlotPD(pose.fov_pd[fi], o - s);
+				}
+			}
+			if (lm.numDetections_ == 0)
+				continue;
+			if (multiOctave())
+			{
+				for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
+					if (!(detected & (1 << o)))
+						t.miss += logMissSlotPD(pose.fov_pd[fi], o - s);
+			}
+			else if (c.DA_bimap_[k].right.count(lm.id) > 0)
+				t.pd += std::log(fovPD(pose, fi));
+			else
+				t.miss += std::log(1 - fovPD(pose, fi));
+		}
+		if (lm.numDetections_ > 0)
+		{
+			t.exist = config.logExistenceOdds;
+			double minDepth;
+			double det = landmarkInfo(c, lm, minDepth).determinant();
+			if (det > 0)
+				t.det = -0.5 * std::log(det);
+		}
+		lm.position = saved;
+		return t;
+	}
+
+	inline int VectorGLMBSLAM6D::buildScaleDesc(const VectorGLMBComponent6D &c, const std::vector<std::pair<int, int>> &meas, const std::vector<int> &bins,
+												std::vector<std::pair<int, ORBDescriptor>> &out, int &modeN) const
+	{
+		thread_local std::vector<int> ub, n;
+		thread_local std::vector<BitCounts256> cnt;
+		ub.assign(bins.begin(), bins.end());
+		std::sort(ub.begin(), ub.end());
+		ub.erase(std::unique(ub.begin(), ub.end()), ub.end());
+		n.assign(ub.size(), 0);
+		cnt.assign(ub.size(), BitCounts256());
+		for (size_t j = 0; j < meas.size(); j++)
+		{
+			int b = std::lower_bound(ub.begin(), ub.end(), bins[j]) - ub.begin();
+			auto &pose = c.poses_[meas[j].first];
+			auto &m = pose.matches_left_to_right[meas[j].second];
+			n[b]++;
+			cnt[b].add(pose.descriptors_left[m.queryIdx]);
+			cnt[b].add(pose.descriptors_right[m.trainIdx]);
+		}
+		out.clear();
+		int mode = 0;
+		for (size_t b = 0; b < ub.size(); b++)
+		{
+			out.push_back({ub[b], cnt[b].greaterThan(n[b])});
+			if (n[b] > n[mode])
+				mode = b;
+		}
+		modeN = n[mode];
+		return ub[mode];
+	}
+
+	inline void VectorGLMBSLAM6D::rebuildScaleDesc(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
+	{
+		thread_local std::vector<std::pair<int, int>> meas;
+		thread_local std::vector<int> bins;
+		thread_local std::vector<double> lvl0;
+		lm.hasBirthDesc_ = false;
+		meas.clear(), bins.clear(), lvl0.clear();
+		for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+			for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
+			{
+				auto &pose = c.poses_[*kIt];
+				int level = pose.keypoints_left[pose.matches_left_to_right[r.first->second].queryIdx].octave;
+				double depth = (lm.position - pose.pose.translation()).norm();
+				meas.push_back({*kIt, r.first->second});
+				bins.push_back(scaleBin(pose, depth, level));
+				lvl0.push_back(depth * pose.mvScaleFactors[level]);
+			}
+		if (meas.empty())
+		{
+			resetScaleDesc(lm);
+			return;
+		}
+		int modeN;
+		int modeBin = buildScaleDesc(c, meas, bins, lm.scaleDesc, modeN);
+		if (config.predictScaleNoMargin_)
+			lm.mfScaleRefDistance = modeLevel0(bins, lvl0, modeBin) / modeN;
+	}
+
+	inline bool VectorGLMBSLAM6D::isCandidate(VectorGLMBComponent6D &c, int k, int nz, int lmId)
+	{
+		if (k < daMinpose_ || k >= maxpose_ || nz >= c.DAProbs_[k].size())
+			return false;
+		auto &i = c.DAProbs_[k][nz].i;
+		return std::find(i.begin(), i.end(), lmId) != i.end();
+	}
+
+	inline bool VectorGLMBSLAM6D::moveDetections(VectorGLMBComponent6D &c, OrbslamMapPoint &src, OrbslamMapPoint &dst, const std::vector<std::pair<int, int>> &moves, bool relaxed)
+	{
+		auto inFoV = [&](int k)
+		{
+			auto &fov = c.poses_[k].fov_;
+			return k >= daMinpose_ && k < maxpose_ && std::find(fov.begin(), fov.end(), dst.id) != fov.end();
+		};
+		auto clashes = [&](int k, int nz)
+		{
+			for (auto r = c.DA_bimap_[k].right.equal_range(dst.id); r.first != r.second; ++r.first)
+				if (!multiOctave() || measOctave(c.poses_[k], r.first->second) == measOctave(c.poses_[k], nz))
+					return true;
+			return false;
+		};
+		for (auto [k, nz] : moves)
+			if (!clashes(k, nz) && !(relaxed ? inFoV(k) : isCandidate(c, k, nz, dst.id)))
+				return false;
+		for (auto [k, nz] : moves)
+		{
+			auto it = c.DA_bimap_[k].left.find(nz);
+			src.numDetections_--;
+			src.eraseDetection(k);
+			if (clashes(k, nz))
+			{
+				c.DA_bimap_[k].left.erase(it);
+				continue;
+			}
+			c.DA_bimap_[k].left.replace_data(it, dst.id);
+			dst.numDetections_++;
+			dst.is_detected.insert(k);
+		}
+		return true;
 	}
 
 	inline double VectorGLMBSLAM6D::sampleLMDeath(VectorGLMBComponent6D &c)
@@ -2911,6 +4957,8 @@ void print_map(const MapType & m)
 #ifdef _OPENMP
 		threadnum = omp_get_thread_num();
 #endif
+		if (visHMM())
+			visPass(c, -1);
 
 		for (int i = 0; i < c.landmarks_.size(); i++)
 		{
@@ -2922,7 +4970,32 @@ void print_map(const MapType & m)
 				continue;
 			}
 
-			c.landmarksResetProb_[i] =(c.landmarks_[i].numDetections_)*config.logKappa_ -(c.landmarks_[i].numDetections_) * std::log(config.PD_) - (c.landmarks_[i].numFoV_ - c.landmarks_[i].numDetections_) * std::log(1 - config.PD_) - config.logExistenceOdds;
+			if (visHMM())
+			{
+				auto &lm = c.landmarks_[i];
+				c.landmarksResetProb_[i] = lm.numDetections_ * config.logKappa_ - lm.visLogLik_ - config.logExistenceOdds;
+			}
+			else if (multiOctave())
+			{
+				auto &lm = c.landmarks_[i];
+				double logPDOddsDet = 0;
+				for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+					for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
+						logPDOddsDet += detLogOdds(c.poses_[*kIt], lm, measOctave(c.poses_[*kIt], r.first->second));
+				c.landmarksResetProb_[i] = lm.numDetections_ * config.logKappa_ - logPDOddsDet - lmLogMiss(lm) - config.logExistenceOdds;
+			}
+			else if (config.pdAngleTau_ > 0)
+			{
+				double logPDOddsDet = 0;
+				for (int k : c.landmarks_[i].is_detected)
+				{
+					double pd = pdFor(c.poses_[k], c.landmarks_[i]);
+					logPDOddsDet += std::log(pd / (1 - pd));
+				}
+				c.landmarksResetProb_[i] = c.landmarks_[i].numDetections_ * config.logKappa_ - logPDOddsDet - lmLogMiss(c.landmarks_[i]) - config.logExistenceOdds;
+			}
+			else
+				c.landmarksResetProb_[i] =(c.landmarks_[i].numDetections_)*config.logKappa_ -(c.landmarks_[i].numDetections_) * std::log(config.PD_) - (c.landmarks_[i].numFoV_ - c.landmarks_[i].numDetections_) * std::log(1 - config.PD_) - config.logExistenceOdds;
 			//c.landmarksResetProb_[i] =( (double)( c.landmarks_[i].numDetections_))/c.landmarks_[i].numFoV_;
 			double det_r =( (double)( c.landmarks_[i].numDetections_))/c.landmarks_[i].numFoV_;
 			// double p;
@@ -2958,11 +5031,11 @@ void print_map(const MapType & m)
 						// 		break;
 						// 	}
 						// }
-						c.DA_bimap_[k].right.erase(it);
+						c.DA_bimap_[k].right.erase(c.landmarks_[i].id);
 					}
 				}
 				expectedWeightChange +=-config.logExistenceOdds;
-				expectedWeightChange += -std::log(1 - config.PD_) * c.landmarks_[i].numFoV_;
+				expectedWeightChange += -lmLogMiss(c.landmarks_[i]);
 				
 				//  std::cout << termcolor::red << "KILL LANDMARK\n" << termcolor::reset
 				//  << c.landmarksResetProb_[i] << " n "
@@ -2980,6 +5053,192 @@ void print_map(const MapType & m)
 		// std::cout << "Death Change  " <<expectedWeightChange <<"\n";
 		return expectedWeightChange;
 	}
+	/**
+	 * Per-thread scratch marks indexed by landmark. Each call reserves `span` fresh stamp values
+	 * starting at the returned base + 1, so stale marks from earlier calls never match and the
+	 * buffer is never cleared; 0 is never a valid stamp.
+	 */
+	inline std::vector<int> &landmarkMarks(size_t size, int span, int &base)
+	{
+		thread_local std::vector<int> marks;
+		thread_local int next = 0;
+		if (marks.size() < size)
+			marks.resize(size, 0);
+		if (next > std::numeric_limits<int>::max() - span - 1)
+		{
+			std::fill(marks.begin(), marks.end(), 0);
+			next = 0;
+		}
+		base = next;
+		next += span + 1;
+		return marks;
+	}
+
+	/**
+	 * Cheap frustum test on flat copies of landmark positions and distance limits. It rejects only
+	 * pairs OrbslamPose::isInFrustum would also reject (margins far above rounding error), so calling
+	 * isInFrustum only when mayBeVisible() holds gives the same result.
+	 */
+	struct FrustumPrefilter
+	{
+		std::vector<Eigen::Vector3d> pos;
+		std::vector<double> maxD2, minD2;
+		double fx, fy, skew, cx, cy, fxb;
+		Eigen::Matrix3d R;
+		Eigen::Vector3d t;
+		double minX, maxX, minY, maxY;
+
+		FrustumPrefilter(const VectorGLMBComponent6D &c, const std::vector<int> &lms)
+		{
+			const auto &K = c.camera.calibration();
+			fx = K.fx(), fy = K.fy(), skew = K.skew(), cx = K.px(), cy = K.py(), fxb = K.fx() * K.baseline();
+			pos.resize(lms.size());
+			maxD2.resize(lms.size());
+			minD2.resize(lms.size());
+			for (size_t i = 0; i < lms.size(); i++)
+			{
+				auto &lm = c.landmarks_[lms[i]];
+				pos[i] = lm.position;
+				double maxD = lm.mfMaxDistance * (1 + 1e-4) + 1e-3;
+				double minD = lm.mfMinDistance * (1 - 1e-4) - 1e-3;
+				maxD2[i] = maxD * maxD;
+				minD2[i] = minD > 0 ? minD * minD : 0;
+			}
+		}
+		void setPose(const OrbslamPose &p)
+		{
+			R = p.pose.rotation().matrix();
+			t = p.pose.translation();
+			minX = p.mnMinX - 1, maxX = p.mnMaxX + 1, minY = p.mnMinY - 1, maxY = p.mnMaxY + 1;
+		}
+		bool mayBeVisible(size_t i) const
+		{
+			Eigen::Vector3d d = pos[i] - t;
+			double d2 = d.squaredNorm();
+			if (d2 > maxD2[i] || d2 < minD2[i])
+				return false;
+			double z = R.col(2).dot(d);
+			if (z < -1e-9)
+				return false;
+			if (z > 1e-6)
+			{
+				double x = R.col(0).dot(d), y = R.col(1).dot(d);
+				double u = (fx * x + skew * y) / z + cx;
+				double v = fy * y / z + cy;
+				if (u < minX || u > maxX || v < minY || v > maxY || u - fxb / z < minX)
+					return false;
+			}
+			return true;
+		}
+	};
+
+	/**
+	 * Bounds OrbslamPose::isInFrustum over every pose within tol of (R0, t0) (|dt| and Frobenius |dR|)
+	 * and every landmark within tol of its Ref (position, normal, min/max distance):
+	 * OUT if it is false for all of them, IN if it is true with the same predicted scale for all,
+	 * FRAGILE otherwise. Margins also cover isInFrustum's float rounding.
+	 */
+	struct FovClassifier
+	{
+		enum Result { OUT, IN, FRAGILE };
+		double fx, fy, skew, cx, cy, fxb, tol, cosLimit;
+
+		FovClassifier(const VectorGLMBComponent6D &c, double tol, float viewingCosLimit) : tol(tol), cosLimit(viewingCosLimit)
+		{
+			const auto &K = c.camera.calibration();
+			fx = K.fx(), fy = K.fy(), skew = K.skew(), cx = K.px(), cy = K.py(), fxb = K.fx() * K.baseline();
+		}
+		Result operator()(const Eigen::Matrix3d &R0, const Eigen::Vector3d &t0, const OrbslamPose &pose, const FovCache::Ref &r) const
+		{
+			Eigen::Vector3d a = r.p0 - t0;
+			double dist = a.norm();
+			if (dist < 1e-6)
+				return FRAGILE;
+			double ea = 2 * tol;			   // bound on |change of p - t|
+			double ed = ea + tol * dist;	   // bound on |change of the camera-frame point|
+			double eD = tol + 1e-5 + 1e-6 * dist; // distance-limit change plus float rounding
+			double minD = r.minD0, maxD = r.maxD0;
+			if (dist + ea + eD < minD || dist - ea - eD > maxD)
+				return OUT;
+			bool in = dist - ea - eD >= minD && dist + ea + eD <= maxD;
+
+			double cos0 = a.dot(r.n0) / dist;
+			double ecos = 2 * ea / dist * (r.n0.norm() + tol) + tol + 1e-6;
+			if (cos0 + ecos < cosLimit)
+				return OUT;
+			in = in && cos0 - ecos >= cosLimit;
+
+			Eigen::Vector3d d = R0.transpose() * a;
+			double x = d.x(), y = d.y(), z = d.z();
+			if (z + ed < 0)
+				return OUT;
+			double zmin = z - ed;
+			if (zmin <= 0)
+				return FRAGILE;
+			double bx = ed * (z + std::abs(x)) / (z * zmin), by = ed * (z + std::abs(y)) / (z * zmin), b1 = ed / (z * zmin);
+			double u = (fx * x + skew * y) / z + cx, v = fy * y / z + cy, uR = u - fxb / z;
+			double du = std::abs(fx) * bx + std::abs(skew) * by + 1e-6 * (1 + std::abs(u));
+			double dv = std::abs(fy) * by + 1e-6 * (1 + std::abs(v));
+			double duR = du + std::abs(fxb) * b1 + 1e-6 * (1 + std::abs(uR));
+			if (u + du < pose.mnMinX || u - du > pose.mnMaxX || v + dv < pose.mnMinY || v - dv > pose.mnMaxY
+				|| uR + duR < pose.mnMinX || uR - duR > pose.mnMaxX)
+				return OUT;
+			in = in && u - du >= pose.mnMinX && u + du <= pose.mnMaxX && v - dv >= pose.mnMinY && v + dv <= pose.mnMaxY
+				&& uR - duR >= pose.mnMinX && uR + duR <= pose.mnMaxX;
+			if (!in)
+				return FRAGILE;
+
+			double lo = dist - ea - eD, hi = dist + ea + eD;
+			if (lo <= 0 || maxD - tol <= 0)
+				return FRAGILE;
+			double lsf = pose.mfLogScaleFactor;
+			auto level = [&](double q)
+			{
+				int n = std::ceil(q);
+				return n < 0 ? 0 : n >= pose.mnScaleLevels ? pose.mnScaleLevels - 1 : n;
+			};
+			if (r.refD0 - tol <= 0)
+				return FRAGILE;
+			if (level(std::log((r.refD0 - tol) / hi) / lsf - 1e-6) != level(std::log((r.refD0 + tol) / lo) / lsf + 1e-6))
+				return FRAGILE;
+			return IN;
+		}
+	};
+
+	/**
+	 * Flat mirror of which measurements are associated in frames [minpose, maxpose); frames outside
+	 * the window are answered from the bimap. Callers must call set() whenever they change DA_bimap_.
+	 */
+	struct MeasurementAssociationFlags
+	{
+		int k0 = 0;
+		std::vector<std::vector<char>> flags;
+
+		void build(const VectorGLMBComponent6D &c, int minpose, int maxpose)
+		{
+			k0 = minpose;
+			flags.resize(std::max(maxpose - minpose, 0));
+			for (int k = minpose; k < maxpose; k++)
+			{
+				auto &f = flags[k - k0];
+				f.assign(c.poses_[k].Z_.size(), 0);
+				for (auto &assoc : c.DA_bimap_[k].left)
+					f[assoc.first] = 1;
+			}
+		}
+		bool associated(const VectorGLMBComponent6D &c, int k, int nz) const
+		{
+			if (k < k0 || k - k0 >= flags.size())
+				return c.DA_bimap_[k].left.count(nz) > 0;
+			return flags[k - k0][nz];
+		}
+		void set(int k, int nz, bool value)
+		{
+			if (k >= k0 && k - k0 < flags.size())
+				flags[k - k0][nz] = value;
+		}
+	};
+
 	inline double VectorGLMBSLAM6D::reverseSampleDA(VectorGLMBComponent6D &c){
 		//checkNumDet(c);
 		int threadnum = 0;
@@ -2990,12 +5249,18 @@ void print_map(const MapType & m)
 		//c.tomerge_.clear();
 		//AssociationProbabilities probs;
 		double expectedWeightChange = 0;
-		for (unsigned int k = minpose_; k < maxpose_; k++){
+		std::vector<double> P;
+		AssociationProbabilities probs;
+		MeasurementAssociationFlags measAssoc;
+		measAssoc.build(c, daMinpose_, maxpose_);
+		for (unsigned int k = daMinpose_; k < maxpose_; k++){
 			// break;
 			// std::cout  << "testk " << k  << " maxpose " << maxpose_ << "\n";
 			if(k>=maxpose_){
 				break;
 			}
+			if (!c.poses_[k].isKeypose)
+				continue;
 			// std::cout  << "testk " << k << "\n";
 			for(int lmFovIdx =0; lmFovIdx <c.poses_.at(k).fov_.size();lmFovIdx++){
 				int lmidx = c.poses_.at(k).fov_.at(lmFovIdx);
@@ -3004,27 +5269,22 @@ void print_map(const MapType & m)
 
 
 
-				
-				
-					std::vector<double> P;
-					AssociationProbabilities probs;
 
 
-
-
+					probs.i.clear();
+					probs.l.clear();
 					probs.i.push_back(-5);
 					probs.l.push_back(config.logKappa_);
 
 
 					if (lm.numDetections_==0 ){
 						if (lm.birthTime_ < c.poses_[k].stamp && lm.birthTime_ > c.poses_[k].stamp-1.0){
-							probs.l[0] += -config.logExistenceOdds - (lm.numFoV_-1) * std::log(1 - config.PD_) ;
+							probs.l[0] += -config.logExistenceOdds - lmLogMissExcept(c.poses_[k], lm);
 						}else{
 							continue;
 						}
 						int kbirth = lm.birthPose->id;
-						auto it = c.DA_bimap_[kbirth].left.find(lm.birthMatch);
-						if (it != c.DA_bimap_[kbirth].left.end()){
+						if (measAssoc.associated(c, kbirth, lm.birthMatch)){
 							continue;
 							// initial measurement is associated skip
 						}
@@ -3049,7 +5309,7 @@ void print_map(const MapType & m)
 
 
 					if (lm.numDetections_==1 && prevDA >=0){
-						probs.l[0] += -config.logExistenceOdds - (lm.numFoV_-1) * std::log(1 - config.PD_);
+						probs.l[0] += -config.logExistenceOdds - lmLogMissExcept(c.poses_[k], lm);
 					}
 
 
@@ -3074,7 +5334,7 @@ void print_map(const MapType & m)
 
 							
 						}else{
-							if (c.DA_bimap_[k].left.count(nz) == 0)
+							if (!measAssoc.associated(c, k, nz))
 							{ // measurement is not already associated to another landmark
 								
 								probs.i.push_back(c.reverseDAProbs_[k][lmFovIdx].i[a]);
@@ -3118,12 +5378,19 @@ void print_map(const MapType & m)
 							auto result = c.DA_bimap_[k].insert({ probs.i[sample] ,  lmidx});
 
 							assert(result.second);
+							if (result.second)
+								measAssoc.set(k, probs.i[sample], true);
 							assert(lm.is_detected.size() == lm.numDetections_);
 						}
 						else
 						{
 							bool result = c.DA_bimap_[k].right.replace_data(it, probs.i[sample]);
 							assert(result);
+							if (result)
+							{
+								measAssoc.set(k, prevDA, false);
+								measAssoc.set(k, probs.i[sample], true);
+							}
 
 						}
 						if (lm.numDetections_>0 ){
@@ -3134,13 +5401,15 @@ void print_map(const MapType & m)
 								auto birth_it2 = c.DA_bimap_[kbirth].right.find(lmidx); 
 
 								if (birth_it2 == c.DA_bimap_[kbirth].right.end()){
-									if(lm.numDetections_== lm.numFoV_){
+									if(!multiOctave() && lm.numDetections_== lm.numFoV_){
 										std::cout << termcolor::red << "adding imposssible det_:\n" << termcolor::reset;
 										printDA(c);
 										assert(0);
 									}
 									auto result = c.DA_bimap_[kbirth].insert({lm.birthMatch, lmidx });
 									assert(result.second);
+									if (result.second)
+										measAssoc.set(kbirth, lm.birthMatch, true);
 									lm.numDetections_++;
 									lm.is_detected.insert(kbirth);
 									assert(lm.numDetections_ == lm.is_detected.size() );
@@ -3156,8 +5425,9 @@ void print_map(const MapType & m)
 					else
 					{ // if a change has to be made and new DA is false alarm, we need to remove the association
 						c.DA_bimap_[k].right.erase(it);
+						measAssoc.set(k, prevDA, false);
 						lm.numDetections_--;
-						lm.is_detected.erase(k);
+						lm.eraseDetection(k);
 						assert(lm.numDetections_ == lm.is_detected.size() );
 						assert(lm.numDetections_ >= 0);
 					}
@@ -3191,8 +5461,19 @@ void print_map(const MapType & m)
 		std::fill(c.landmarksResetProb_.begin(), c.landmarksResetProb_.end(),
 				  -config.logExistenceOdds);
 		std::fill(c.landmarksInitProb_.begin(), c.landmarksInitProb_.end(), config.logExistenceOdds);
-		for (int k = minpose_; k < maxpose_; k++)
+		// lmAssocStamp[slot] == stampBase+k+1  <=>  in frame k the landmark holds a measurement in that slot;
+		// one slot per landmark, or one per landmark and octave with multiOctave
+		const int numSlots = multiOctave() ? c.poses_[0].mnScaleLevels : 1;
+		auto slot = [&](int lmIndex, int k, int nz) { return lmIndex * numSlots + (numSlots > 1 ? measOctave(c.poses_[k], nz) : 0); };
+		int stampBase;
+		std::vector<int> &lmAssocStamp = landmarkMarks(c.landmarks_.size() * numSlots, maxpose_, stampBase);
+		const int lmId0 = c.landmarks_[0].id;
+		MeasurementAssociationFlags measAssoc;
+		measAssoc.build(c, daMinpose_, maxpose_);
+		for (int k = daMinpose_; k < maxpose_; k++)
 		{
+			for (auto &assoc : c.DA_bimap_[k].left)
+				lmAssocStamp[slot(assoc.second - lmId0, k, assoc.first)] = stampBase + k + 1;
 
 			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
 			{
@@ -3200,7 +5481,7 @@ void print_map(const MapType & m)
 				probs.l.clear();
 				double maxprob = -std::numeric_limits<double>::infinity();
 				int maxprobi = 0;
-				auto it = c.DA_bimap_[k].left.find(nz);
+				auto it = measAssoc.associated(c, k, nz) ? c.DA_bimap_[k].left.find(nz) : c.DA_bimap_[k].left.end();
 				double selectedProb;
 				int selectedDA = -5;
 				if (it != c.DA_bimap_[k].left.end())
@@ -3241,7 +5522,7 @@ void print_map(const MapType & m)
 							probs.i.push_back(c.DAProbs_[k][nz].i[a]);
 							if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 1)
 							{
-								likelihood += config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numFoV_) * std::log(1 - config.PD_);
+								likelihood += config.logExistenceOdds + lmLogMiss(c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id]);
 								// std::cout <<" single detection: increase:  " << config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_) <<"\n";
 								probs.l.push_back(likelihood);
 							}
@@ -3257,18 +5538,23 @@ void print_map(const MapType & m)
 						}
 						else
 						{
-							if (c.DA_bimap_[k].right.count(c.DAProbs_[k][nz].i[a]) == 0)
+							// unborn landmark outside the birth window: reject before the bimap lookups
+							if (lm.numDetections_ == 0 && !(lm.birthTime_ < c.poses_[k].stamp && lm.birthTime_ > c.poses_[k].stamp - 1.0))
+								continue;
+							if (lmAssocStamp[slot(c.DAProbs_[k][nz].i[a] - lmId0, k, nz)] != stampBase + k + 1)
 							{ // landmark is not already associated to another measurement
-								
+
 								if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 0)
 								{
 									int kbirth  = lm.birthPose->id;
-									auto birth_it = c.DA_bimap_[kbirth].left.find(lm.birthMatch);
-									if (birth_it == c.DA_bimap_[kbirth].left.end() ){ // if lm spawn measurement is associated then not sample
+									// multiOctave: the birth measurement, added below, needs its octave slot
+									bool birthSlotTaken = numSlots > 1 && k == kbirth && nz != lm.birthMatch
+										&& measOctave(c.poses_[k], nz) == measOctave(c.poses_[k], lm.birthMatch);
+									if (!birthSlotTaken && !measAssoc.associated(c, kbirth, lm.birthMatch)){ // if lm spawn measurement is associated then not sample
 										if (lm.birthTime_ < c.poses_[k].stamp
 										&& lm.birthTime_ > c.poses_[k].stamp-1.0){
 											likelihood +=
-												config.logExistenceOdds + (lm.numFoV_) * std::log(1 - config.PD_);
+												config.logExistenceOdds + lmLogMiss(lm);
 											// std::cout <<" 0 detection: increase:  " << config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_)<<"\n";
 											probs.i.push_back(c.DAProbs_[k][nz].i[a]);
 											probs.l.push_back(likelihood);
@@ -3357,16 +5643,26 @@ void print_map(const MapType & m)
 						{
 							auto result = c.DA_bimap_[k].insert({nz, probs.i[sample]});
 							assert(result.second);
+							if (result.second)
+							{
+								lmAssocStamp[slot(probs.i[sample] - lmId0, k, nz)] = stampBase + k + 1;
+								measAssoc.set(k, nz, true);
+							}
 						}
 						else
 						{
 							auto &prev_lm = c.landmarks_[selectedDA - c.landmarks_[0].id];
 
 							prev_lm.numDetections_--;
-							prev_lm.is_detected.erase(k);
+							prev_lm.eraseDetection(k);
 							assert(prev_lm.numDetections_ >= 0);
 							auto result = c.DA_bimap_[k].left.replace_data(it, probs.i[sample]);
 							assert(result);
+							if (result)
+							{
+								lmAssocStamp[slot(selectedDA - lmId0, k, nz)] = 0;
+								lmAssocStamp[slot(probs.i[sample] - lmId0, k, nz)] = stampBase + k + 1;
+							}
 
 							// add an log for possible landmark merge
 							c.tomerge_.push_back(
@@ -3377,15 +5673,20 @@ void print_map(const MapType & m)
 							
 							auto birth_it = c.DA_bimap_[kbirth].left.find(lm.birthMatch);
 							if (birth_it == c.DA_bimap_[kbirth].left.end()){
-								auto birth_it2 = c.DA_bimap_[kbirth].right.find(probs.i[sample]); 
-								if (birth_it2 == c.DA_bimap_[kbirth].right.end()){
-									if(lm.numDetections_== lm.numFoV_){
+								auto birth_it2 = c.DA_bimap_[kbirth].right.find(probs.i[sample]);
+								// multiOctave: lm may hold another octave in the birth frame; its birth slot is free (birthSlotTaken)
+								if (numSlots > 1 || birth_it2 == c.DA_bimap_[kbirth].right.end()){
+									if(!multiOctave() && lm.numDetections_== lm.numFoV_){
 										std::cout << termcolor::red << " sampling: adding imposssible det_:\n" << termcolor::reset;
 										printDA(c);
 										assert(0);
 									}
 									auto result = c.DA_bimap_[kbirth].insert({c.landmarks_[probs.i[sample] - c.landmarks_[0].id].birthMatch, probs.i[sample] });
 									assert(result.second);
+									if (result.second && kbirth == k)
+										lmAssocStamp[slot(probs.i[sample] - lmId0, k, lm.birthMatch)] = stampBase + k + 1;
+									if (result.second)
+										measAssoc.set(kbirth, c.landmarks_[probs.i[sample] - c.landmarks_[0].id].birthMatch, true);
 									lm.numDetections_++;
 									lm.is_detected.insert(kbirth);
 								}else{
@@ -3399,8 +5700,10 @@ void print_map(const MapType & m)
 					else
 					{ // if a change has to be made and new DA is false alarm, we need to remove the association
 						c.DA_bimap_[k].left.erase(it);
+						lmAssocStamp[slot(selectedDA - lmId0, k, nz)] = 0;
+						measAssoc.set(k, nz, false);
 						c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_--;
-						c.landmarks_[selectedDA - c.landmarks_[0].id].is_detected.erase(k);
+						c.landmarks_[selectedDA - c.landmarks_[0].id].eraseDetection(k);
 						assert(c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_ >= 0);
 						assert(c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_ == c.landmarks_[selectedDA - c.landmarks_[0].id].is_detected.size());
 					}
@@ -3416,10 +5719,11 @@ void print_map(const MapType & m)
 
 	inline void VectorGLMBSLAM6D::rebuildIsam(VectorGLMBComponent6D &c){
 		//std::cout << "rebuilding isam\n";
-		c.isam = boost::make_shared<gtsam::ISAM2>(config.isam2_parameters);
+		c.isam = std::make_shared<gtsam::ISAM2>(config.isam2_parameters);
 		c.landmark_edge_indices.clear();
 		c.removed_edges.clear();
-		c.odometry_indices.clear();
+		c.odometry_indices.reset(VectorGLMBComponent6D::OdometryIndexMap{});
+		c.imu_indices.reset(VectorGLMBComponent6D::ImuIndexMap{});
 		c.new_edges.resize (0);
 		c.new_nodes.clear();
 
@@ -3437,173 +5741,274 @@ void print_map(const MapType & m)
 		//c.new_edges.push_back(c.odometries_[0]);
 		c.new_edges.addPrior(0 , c.initial_pose , config.odom_noise );
 		c.new_nodes.insert(0 , c.initial_pose);
+		addImuPriors(c);
 
 		
 
-		c.isam_result = c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
-		c.current_estimate = c.isam->calculateBestEstimate();
+		c.isam_result = isamUpdate(c);
+		c.current_estimate.reset(isamEstimate(c));
 		loadEstimate(c);
 
 
 	}
 	inline void VectorGLMBSLAM6D::updateMetaStates(VectorGLMBComponent6D &c)
 	{
+		thread_local std::vector<std::pair<int, int>> sig;
+		thread_local std::vector<int> bins;
+		thread_local std::vector<double> lvl0;
+		const bool fastMeta = config.fastMetaTol_ >= 0.0;
+		const double fastTol2 = fastMeta ? config.fastMetaTol_ * config.fastMetaTol_ : 0.0;
+		const double maxStamp = maxpose_ > 0 ? c.poses_[maxpose_ - 1].stamp : std::numeric_limits<double>::infinity();
 
 		for (auto &map_point : c.landmarks_)
+		{
+			if (fastMeta && map_point.birthTime_ > maxStamp)
+				break;
+			if (idleBirth(c, map_point))
+				continue;
+			auto &mc = map_point.meta_;
+			if (map_point.numDetections_ > 0)
 			{
-
-				if (map_point.numDetections_ >0){
-					
-					std::vector<int> avg_desc(256,0);
-					map_point.normalVector.setZero();
-					double avg_depth=0;
-					double max_depth=0;
-					double min_depth= std::numeric_limits<double>::infinity();
-					int max_dist_bef = 0 ;
-
-					std::vector<ORBDescriptor*> descriptors;
-					std::vector<int> distances_bef, distances_after;
-
-
-					for (int k : map_point.is_detected){
-
-						
-						
-						auto it = c.DA_bimap_[k].right.find(map_point.id);
-						assert ( it != c.DA_bimap_[k].right.end() );
-						int nz = it->second;
-						int nl = c.poses_[k].matches_left_to_right[nz].queryIdx;
-						int nr = c.poses_[k].matches_left_to_right[nz].trainIdx;
-						auto &desc_left = c.poses_[k].descriptors_left[nl];
-						auto &desc_right = c.poses_[k].descriptors_right[nr];
-						distances_bef.push_back(ORBDescriptor::distance(map_point.descriptor , desc_left));
-						distances_bef.push_back(ORBDescriptor::distance(map_point.descriptor , desc_right));
-						int d =ORBDescriptor::distance(map_point.descriptor , desc_left) + ORBDescriptor::distance(map_point.descriptor , desc_right);
-
-						if (max_dist_bef < d){
-							max_dist_bef = d;
+				if (fastMeta && mc.geomValid && mc.n == map_point.numDetections_ &&
+					(map_point.position - mc.lastPos).squaredNorm() <= fastTol2 &&
+					mc.lastPoseT.size() == mc.sig.size())
+				{
+					bool unchanged = true;
+					for (size_t si = 0; si < mc.sig.size(); si++)
+					{
+						int k = mc.sig[si].first;
+						int nz = mc.sig[si].second;
+						auto it = c.DA_bimap_[k].left.find(nz);
+						if (it == c.DA_bimap_[k].left.end() || it->second != map_point.id ||
+							(c.poses_[k].pose.translation() - mc.lastPoseT[si]).squaredNorm() > fastTol2)
+						{
+							unchanged = false;
+							break;
 						}
-						// assert(d <=200);
+					}
+					if (unchanged)
+						continue;
+				}
+				map_point.hasBirthDesc_ = false;
+				map_point.normalVector.setZero();
+				double avg_depth = 0;
+				double max_depth = 0;
+				double min_depth = std::numeric_limits<double>::infinity();
+				int max_dist_bef = 0;
+				sig.clear(), bins.clear(), lvl0.clear();
 
-
-						descriptors.push_back(&c.poses_[k].descriptors_left[nl]);
-						descriptors.push_back(&c.poses_[k].descriptors_right[nr]);
-						for(int i=0;i<256;i++){
-							if (desc_left.desc[i])
-								avg_desc[i]++;
-							if (desc_right.desc[i])
-								avg_desc[i]++;
+				// each associated measurement once
+				for (auto kIt = map_point.is_detected.begin(); kIt != map_point.is_detected.end(); kIt = map_point.is_detected.upper_bound(*kIt))
+					for (auto r = c.DA_bimap_[*kIt].right.equal_range(map_point.id); r.first != r.second; ++r.first)
+					{
+						int k = *kIt;
+						int nz = r.first->second;
+						auto &pose = c.poses_[k];
+						int nl = pose.matches_left_to_right[nz].queryIdx;
+						sig.push_back({k, nz});
+						if (!config.scaleDescriptors_)
+						{
+							int d = ORBDescriptor::distance(map_point.descriptor, pose.descriptors_left[nl]) + ORBDescriptor::distance(map_point.descriptor, pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]);
+							max_dist_bef = std::max(max_dist_bef, d);
 						}
 						Eigen::Vector3d lmpos = map_point.position;
-						Eigen::Vector3d poset = c.poses_[k].pose.translation();
-						int level = c.poses_[k].keypoints_left[nl].octave;
-						double depth = (lmpos-poset).norm();
-						if (max_depth<depth){
-							max_depth = depth;
-						}
-						if (min_depth > depth){
+						Eigen::Vector3d poset = pose.pose.translation();
+						int level = pose.keypoints_left[nl].octave;
+						double depth = (lmpos - poset).norm();
+						max_depth = std::max(max_depth, depth);
+						if (min_depth > depth)
 							min_depth = depth;
+						avg_depth += depth * pose.mvScaleFactors[level];
+						map_point.normalVector += (lmpos - poset).normalized();
+						if (config.scaleDescriptors_)
+						{
+							bins.push_back(scaleBin(pose, depth, level));
+							lvl0.push_back(depth * pose.mvScaleFactors[level]);
 						}
-						avg_depth +=depth*c.poses_[k].mvScaleFactors[level];
-						map_point.normalVector += (lmpos-poset).normalized();
-
 					}
-					avg_depth = avg_depth/map_point.numDetections_;
-					map_point.mfMaxDistance = std::max( 1.8*avg_depth , 1.3*max_depth);
-					//assert(map_point.mfMaxDistance<10.0);
-					map_point.mfMinDistance = std::min(map_point.mfMaxDistance / c.poses_[0].mvScaleFactors[ c.poses_[0].mnScaleLevels - 1] * 0.4 , 0.6*min_depth);
+				avg_depth = avg_depth / map_point.numDetections_;
+				map_point.mfMaxDistance = std::max(1.8 * avg_depth, 1.3 * max_depth);
+				map_point.mfScaleRefDistance = config.predictScaleNoMargin_ ? avg_depth : map_point.mfMaxDistance;
+				map_point.mfMinDistance = std::min(map_point.mfMaxDistance / c.poses_[0].mvScaleFactors[c.poses_[0].mnScaleLevels - 1] * 0.4, 0.6 * min_depth);
+				if (config.maxDistanceFactor_ > 0)
+					map_point.mfMaxDistance = std::max(config.maxDistanceFactor_ * avg_depth, 1.05 * max_depth);
 
-					assert(max_depth < map_point.mfMaxDistance);
-					assert(min_depth > map_point.mfMinDistance);
+				assert(max_depth < map_point.mfMaxDistance);
+				assert(min_depth > map_point.mfMinDistance);
 
-					ORBDescriptor newDesc ;
-
-					
-						
-					for(int i=0;i<256;i++){
-						newDesc.desc[i] = avg_desc[i]>map_point.numDetections_;
+				// the majority descriptor depends only on the associated measurements
+				bool same = mc.n == map_point.numDetections_ && mc.sig == sig;
+				if (!same)
+				{
+					BitCounts256 cnt;
+					for (auto [k, nz] : sig)
+					{
+						auto &m = c.poses_[k].matches_left_to_right[nz];
+						cnt.add(c.poses_[k].descriptors_left[m.queryIdx]);
+						cnt.add(c.poses_[k].descriptors_right[m.trainIdx]);
 					}
-					
-					int ii=0;
-					int max_dist = 0;
-					for (int ndesc=1; ndesc < descriptors.size() ; ndesc+=2){
-						int d = ORBDescriptor::distance(newDesc , *descriptors[ndesc])+ORBDescriptor::distance(newDesc , *descriptors[ndesc-1]);
-						if (d>max_dist){
-							max_dist = d;
-						}
-						// distances_after.push_back(ORBDescriptor::distance(map_point.descriptor , *desc));
-						// ii++;
-						// if(ii%2 ==0 ){
-						// 	assert(distances_after[ii-1]+distances_after[ii-2] <=200);
-						// }
-						
+					mc.desc = cnt.greaterThan(map_point.numDetections_);
+					mc.maxDist = 0;
+					for (auto [k, nz] : sig)
+					{
+						auto &m = c.poses_[k].matches_left_to_right[nz];
+						int d = ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_right[m.trainIdx]) + ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_left[m.queryIdx]);
+						mc.maxDist = std::max(mc.maxDist, d);
 					}
-					if (max_dist_bef>200 && max_dist >200){
-						std::cout << termcolor::red <<  " dist is impossible\n"  << termcolor::reset; 
-						assert(0);
-					}
-
-					if (max_dist <=200){
-						map_point.descriptor = newDesc;
-					}
-					map_point.normalVector.normalize();
-
-
-
-				}else{
-					map_point.normalVector =  (map_point.position-map_point.birthPose->pose.translation()).normalized();
-					
-					map_point.descriptor = map_point.birthPose->descriptors_left[map_point.birthPose->matches_left_to_right[map_point.birthMatch].queryIdx];
-
+					mc.sig = sig;
+					mc.n = map_point.numDetections_;
 				}
+				if (!config.scaleDescriptors_ && max_dist_bef > 200 && mc.maxDist > 200)
+				{
+					std::cout << termcolor::red << " dist is impossible\n" << termcolor::reset;
+					assert(0);
+				}
+				if (mc.maxDist <= 200)
+					map_point.descriptor = mc.desc;
 
+				if (config.scaleDescriptors_)
+				{
+					if (sig.empty())
+						resetScaleDesc(map_point);
+					else
+					{
+						if (!same || mc.bins != bins)
+						{
+							mc.modeBin = buildScaleDesc(c, sig, bins, mc.scaleDesc, mc.modeN);
+							mc.bins = bins;
+						}
+						if (map_point.scaleDesc != mc.scaleDesc)
+							map_point.scaleDesc = mc.scaleDesc;
+						if (config.predictScaleNoMargin_)
+							map_point.mfScaleRefDistance = modeLevel0(bins, lvl0, mc.modeBin) / mc.modeN;
+					}
+				}
+				map_point.normalVector.normalize();
+				if (fastMeta)
+				{
+					mc.lastPos = map_point.position;
+					mc.lastPoseT.resize(mc.sig.size());
+					for (size_t si = 0; si < mc.sig.size(); si++)
+						mc.lastPoseT[si] = c.poses_[mc.sig[si].first].pose.translation();
+					mc.geomValid = true;
+				}
 			}
+			else
+			{
+				mc.geomValid = false;
+				map_point.normalVector = (map_point.position - map_point.birthPose->pose.translation()).normalized();
+				// most landmarks are undetected birth candidates; rewriting their constant birth descriptors is all cache misses
+				if (!map_point.hasBirthDesc_)
+				{
+					auto &bp = *map_point.birthPose;
+					map_point.descriptor = bp.descriptors_left[bp.matches_left_to_right[map_point.birthMatch].queryIdx];
+					if (config.scaleDescriptors_)
+						resetScaleDesc(map_point);
+					map_point.hasBirthDesc_ = true;
+				}
+			}
+		}
+	}
 
-		return;
+	/** landmarks that can enter any FoV, in index order (stops where the scan used to break) */
+	inline std::vector<int> fovCandidates(const VectorGLMBComponent6D &c, int minpose, int maxpose)
+	{
+		std::vector<int> candidates;
+		for (int lm = 0; lm < c.landmarks_.size(); lm++)
+		{
+			if(c.landmarks_[lm].birthTime_ > c.poses_[maxpose-1].stamp){
+				break;
+			}
+			if (c.landmarks_[lm].numDetections_ > 0 || (c.landmarks_[lm].birthTime_ <= c.poses_[maxpose-1].stamp && c.landmarks_[lm].birthTime_ >= c.poses_[minpose].stamp))
+				candidates.push_back(lm);
+		}
+		return candidates;
 	}
 
 	inline void VectorGLMBSLAM6D::updateFoV(VectorGLMBComponent6D &c)
 	{
-		for (auto &map_point : c.landmarks_)
+		if (config.fovCacheTol_ <= 0)
 		{
-			map_point.numFoV_ = 0;
-			map_point.numFoV_ = 0;
-			map_point.is_in_fov_.resize(0);
-			map_point.predicted_scales.resize(0);
+			updateFoVFull(c);
+			return;
 		}
+		updateFoVCached(c);
+		if (!config.fovCacheVerify_)
+			return;
+		std::vector<std::vector<int>> fov(maxpose_), scales(maxpose_);
+		for (int k = 0; k < maxpose_; k++)
+			fov[k] = c.poses_[k].fov_, scales[k] = c.poses_[k].predicted_scales;
+		std::vector<int> numFoV(c.landmarks_.size());
+		for (int lm = 0; lm < c.landmarks_.size(); lm++)
+			numFoV[lm] = c.landmarks_[lm].numFoV_;
+		updateFoVFull(c);
+		for (int k = 0; k < maxpose_; k++)
+		{
+			if (fov[k] != c.poses_[k].fov_ || scales[k] != c.poses_[k].predicted_scales)
+			{
+				std::cerr << "fovCache mismatch at pose " << k << ": " << fov[k].size() << " vs " << c.poses_[k].fov_.size() << " landmarks\n";
+				std::abort();
+			}
+		}
+		for (int lm = 0; lm < c.landmarks_.size(); lm++)
+		{
+			if (numFoV[lm] != c.landmarks_[lm].numFoV_)
+			{
+				std::cerr << "fovCache numFoV mismatch at landmark " << lm << "\n";
+				std::abort();
+			}
+		}
+	}
+
+	inline int VectorGLMBSLAM6D::associatedScale(VectorGLMBComponent6D &c, int k, int lm)
+	{
+		if (!config.predictScale_)
+			return 0;
+		const float dist = c.poses_[k].pose.transformTo(c.landmarks_[lm].position).norm();
+		return c.landmarks_[lm].predictScale(dist, &c.poses_[k]);
+	}
+
+	inline void VectorGLMBSLAM6D::updateFoVFull(VectorGLMBComponent6D &c)
+	{
+		for (auto &map_point : c.landmarks_)
+			map_point.numFoV_ = 0, map_point.sumLogMiss_ = 0;
+
+		std::vector<int> candidates = fovCandidates(c, minpose_, maxpose_);
+		// lmAssocStamp[lm index] == stampBase+k+1  <=>  DA_bimap_[k].right contains the landmark
+		int stampBase;
+		std::vector<int> &lmAssocStamp = landmarkMarks(c.landmarks_.size(), maxpose_, stampBase);
+		const int lmId0 = c.landmarks_.empty() ? 0 : c.landmarks_[0].id;
+		FrustumPrefilter prefilter(c, candidates);
 
 		for (int k = 0; k < maxpose_; k++)
 		{
 
 			c.poses_[k].fov_.clear();
 			c.poses_[k].predicted_scales.clear();
+			c.poses_[k].fov_pd.clear();
 
 
 			if ( c.poses_[k].Z_.size() > 0 && c.poses_[k].isKeypose)
 			{ // if no measurements we set FoV to empty ,
+				for (auto &assoc : c.DA_bimap_[k].left)
+					lmAssocStamp[assoc.second - lmId0] = stampBase + k + 1;
 
-				for (int lm = 0; lm < c.landmarks_.size(); lm++)
+				prefilter.setPose(c.poses_[k]);
+				for (size_t ci = 0; ci < candidates.size(); ci++)
 				{
-					auto it = c.DA_bimap_[k].right.find(c.landmarks_[lm].id);
-					bool associated = it != c.DA_bimap_[k].right.end();
+					int lm = candidates[ci];
+					bool associated = lmAssocStamp[lm] == stampBase + k + 1;
 					bool isInFov = false;
-					if(c.landmarks_[lm].birthTime_ > c.poses_[maxpose_-1].stamp){
-						break;
-					}
-
-					if (c.landmarks_[lm].numDetections_ > 0 || (c.landmarks_[lm].birthTime_ <= c.poses_[maxpose_-1].stamp && c.landmarks_[lm].birthTime_ >= c.poses_[minpose_].stamp))
-					//if ( (c.landmarks_[lm].birthTime_ <= c.poses_[maxpose_-1].stamp))
 					{
 						double predScale=0;
-						if (associated || c.poses_[k].isInFrustum(&c.landmarks_[lm],
-													config.viewingCosLimit_, c.camera, &predScale))
+						if (associated || (prefilter.mayBeVisible(ci) && c.poses_[k].isInFrustum(&c.landmarks_[lm],
+													config.viewingCosLimit_, c.camera, &predScale)))
 						{
 
 							c.poses_[k].fov_.push_back(c.landmarks_[lm].id);
-							c.poses_[k].predicted_scales.push_back(predScale);
-							c.landmarks_[lm].is_in_fov_.push_back(k);
-							c.landmarks_[lm].predicted_scales.push_back(predScale);
+							c.poses_[k].predicted_scales.push_back(associated ? associatedScale(c, k, lm) : predScale);
 							c.landmarks_[lm].numFoV_++;
+							addToFoV(c.poses_[k], c.landmarks_[lm]);
 							isInFov = true;
 						}
 					}
@@ -3614,23 +6019,229 @@ void print_map(const MapType & m)
 			}
 		}
 	}
+
+	/**
+	 * Same result as updateFoVFull. A keypose row is rebuilt only when the pose moved more than
+	 * fovCacheTol from the row's reference; otherwise only landmarks that are new, moved past the
+	 * tolerance or no longer candidates are re-tested, plus the row's fragile entries.
+	 */
+	inline void VectorGLMBSLAM6D::updateFoVCached(VectorGLMBComponent6D &c)
+	{
+		for (auto &map_point : c.landmarks_)
+			map_point.numFoV_ = 0, map_point.sumLogMiss_ = 0;
+
+		auto &fc = c.fovCache_;
+		const double tol = config.fovCacheTol_;
+		const float cosLimit = config.viewingCosLimit_;
+		const int nlm = c.landmarks_.size();
+		const int lmId0 = c.landmarks_.empty() ? 0 : c.landmarks_[0].id;
+		std::vector<int> candidates = fovCandidates(c, minpose_, maxpose_);
+		fc.lms.resize(nlm);
+		fc.candMark.resize(nlm, 0);
+		fc.changedMark.resize(nlm, 0);
+		if (fc.rows.size() < c.poses_.size())
+			fc.rows.resize(c.poses_.size());
+		const int s = ++fc.stamp;
+		for (int lm : candidates)
+			fc.candMark[lm] = s;
+
+		std::vector<int> refreshed;
+		for (int lm : fc.tracked)
+		{
+			if (fc.candMark[lm] != s)
+			{
+				fc.lms[lm].valid = false;
+				fc.changedMark[lm] = s;
+			}
+		}
+		for (int lm : candidates)
+		{
+			auto &ref = fc.lms[lm];
+			auto &mp = c.landmarks_[lm];
+			if (ref.valid && (mp.position - ref.p0).norm() <= tol && (mp.normalVector - ref.n0).norm() <= tol &&
+				std::abs(mp.mfMinDistance - ref.minD0) <= tol && std::abs(mp.mfMaxDistance - ref.maxD0) <= tol &&
+				std::abs(mp.mfScaleRefDistance - ref.refD0) <= tol)
+				continue;
+			ref.valid = true;
+			ref.p0 = mp.position;
+			ref.n0 = mp.normalVector;
+			ref.minD0 = mp.mfMinDistance;
+			ref.maxD0 = mp.mfMaxDistance;
+			ref.refD0 = mp.mfScaleRefDistance;
+			fc.changedMark[lm] = s;
+			refreshed.push_back(lm);
+		}
+		fc.tracked = candidates;
+		fc.lmsRefreshed += refreshed.size();
+
+		FovClassifier classify(c, tol, cosLimit);
+		auto test = [&](int k, const FovCache::Row &row, int lm, std::vector<FovCache::Entry> &out)
+		{
+			auto cls = classify(row.R0, row.t0, c.poses_[k], fc.lms[lm]);
+			if (cls == FovClassifier::OUT)
+				return;
+			double predScale = 0;
+			bool vis = c.poses_[k].isInFrustum(&c.landmarks_[lm], cosLimit, c.camera, &predScale);
+			bool miss = cls == FovClassifier::IN && !vis;
+			fc.pairTests++;
+			fc.boundMisses += miss;
+			out.push_back({lm, (int)predScale, vis, cls == FovClassifier::FRAGILE || miss});
+		};
+
+		for (int k = maxpose_; k <= fc.maxValidRow && k < (int)fc.rows.size(); k++)
+		{
+			fc.rows[k].valid = false;
+			fc.rows[k].e.clear();
+		}
+		thread_local std::vector<FovCache::Entry> fresh, merged;
+		std::vector<int> assoc;
+		int maxValid = -1;
+		for (int k = 0; k < maxpose_; k++)
+		{
+			auto &pose = c.poses_[k];
+			pose.fov_.clear();
+			pose.predicted_scales.clear();
+			pose.fov_pd.clear();
+			auto &row = fc.rows[k];
+			if (!(pose.Z_.size() > 0 && pose.isKeypose))
+			{
+				row.valid = false;
+				row.e.clear();
+				continue;
+			}
+			fc.rowsSeen++;
+			Eigen::Matrix3d R = pose.pose.rotation().matrix();
+			Eigen::Vector3d t = pose.pose.translation();
+			if (config.fovFreezeOld_ && k < daMinpose_ && row.valid)
+			{
+				// stale geometry; candidates and associations are still applied below
+				row.frozen = true;
+				fc.rowsFrozen++;
+			}
+			else if (!row.valid || row.frozen || (t - row.t0).norm() > tol || (R - row.R0).norm() > tol)
+			{
+				fc.rowsRebuilt++;
+				row.valid = true;
+				row.frozen = false;
+				row.R0 = R;
+				row.t0 = t;
+				row.e.clear();
+				for (int lm : candidates)
+					test(k, row, lm, row.e);
+			}
+			else
+			{
+				fresh.clear();
+				for (int lm : refreshed)
+					test(k, row, lm, fresh);
+				merged.clear();
+				size_t j = 0;
+				for (auto &e : row.e)
+				{
+					if (fc.changedMark[e.lm] == s)
+						continue;
+					while (j < fresh.size() && fresh[j].lm < e.lm)
+						merged.push_back(fresh[j++]);
+					merged.push_back(e);
+					if (e.fragile)
+					{
+						double predScale = 0;
+						merged.back().visible = pose.isInFrustum(&c.landmarks_[e.lm], cosLimit, c.camera, &predScale);
+						merged.back().scale = predScale;
+						fc.fragileTests++;
+					}
+				}
+				while (j < fresh.size())
+					merged.push_back(fresh[j++]);
+				row.e.swap(merged);
+			}
+			maxValid = k;
+
+			// associated landmarks are always in the FoV, as in updateFoVFull
+			assoc.clear();
+			for (auto &a : c.DA_bimap_[k].left)
+			{
+				int lm = a.second - lmId0;
+				if (fc.candMark[lm] == s)
+					assoc.push_back(lm);
+			}
+			std::sort(assoc.begin(), assoc.end());
+			assoc.erase(std::unique(assoc.begin(), assoc.end()), assoc.end());
+			auto emit = [&](int lm, int scale)
+			{
+				pose.fov_.push_back(c.landmarks_[lm].id);
+				pose.predicted_scales.push_back(scale);
+				c.landmarks_[lm].numFoV_++;
+				addToFoV(pose, c.landmarks_[lm]);
+			};
+			size_t j = 0;
+			for (auto &e : row.e)
+			{
+				while (j < assoc.size() && assoc[j] < e.lm)
+				{
+					emit(assoc[j], associatedScale(c, k, assoc[j]));
+					j++;
+				}
+				if (j < assoc.size() && assoc[j] == e.lm)
+				{
+					emit(assoc[j], associatedScale(c, k, assoc[j]));
+					j++;
+				}
+				else if (e.visible && fc.candMark[e.lm] == s)
+					emit(e.lm, e.scale);
+			}
+			for (; j < assoc.size(); j++)
+				emit(assoc[j], associatedScale(c, k, assoc[j]));
+		}
+		fc.maxValidRow = maxValid;
+
+		if (++fc.calls % 2000 == 0)
+		{
+#pragma omp critical(fovstats)
+			std::cout << "fovCache calls " << fc.calls << " rowsRebuilt/frozen/seen " << fc.rowsRebuilt << "/" << fc.rowsFrozen << "/" << fc.rowsSeen
+					  << " lmsRefreshed " << fc.lmsRefreshed << " pairTests " << fc.pairTests << " fragileTests " << fc.fragileTests
+					  << " boundMisses " << fc.boundMisses << "\n";
+		}
+	}
 	
 
 	inline void VectorGLMBSLAM6D::updateDAProbs(VectorGLMBComponent6D &c,
 												int minpose, int maxpose)
 	{
+		const double stereoGate = 50;
+		const double logPDOdds = std::log(config.PD_) - std::log(1 - config.PD_);
+		const double logGaussNorm = -0.5 * 3 * std::log(2 * M_PI); // 3 is dimension of measurement
+		// dumpDACandidates: every N iterations write each candidate of component 0 as iteration,k,nz,lm,numDet,errPx,scaleDiff,descDist,logp
+		const bool dumpCandidates = config.dumpDACandidates_ > 0 && iteration_ % config.dumpDACandidates_ == 0 && &c == &components_[0];
+		std::ofstream candidateDump;
+		if (dumpCandidates)
+			candidateDump.open(config.resultFolder + "/dacand.csv", std::ios::app);
 
 
+		if (visHMM())
+			visPass(c, minpose);
 
+		// swap with empty vectors to release the buffers; clear() keeps their capacity for every past pose
 		for (int k =0; k< minpose;k++){
-			c.reverseDAProbs_[k].clear();
-			c.DAProbs_[k].clear();
+			std::vector<AssociationProbabilities>().swap(c.reverseDAProbs_[k]);
+			std::vector<AssociationProbabilities>().swap(c.DAProbs_[k]);
 		}
 
 		for (int k = minpose; k < maxpose; k++)
 		{
+			// pre-window non-keyposes carry no associations (daExtraKeyposes)
+			if (!c.poses_[k].isKeypose)
+			{
+				std::vector<AssociationProbabilities>().swap(c.reverseDAProbs_[k]);
+				std::vector<AssociationProbabilities>().swap(c.DAProbs_[k]);
+				continue;
+			}
 
-			std::fill(c.reverseDAProbs_[k].begin(),c.reverseDAProbs_[k].end(), AssociationProbabilities() );
+			for (auto &probs : c.reverseDAProbs_[k])
+			{
+				probs.i.clear();
+				probs.l.clear();
+			}
 			c.reverseDAProbs_[k].resize(c.poses_[k].fov_.size());
 			c.DAProbs_[k].resize(c.poses_[k].Z_.size());
 
@@ -3638,11 +6249,37 @@ void print_map(const MapType & m)
 			{
 				c.DAProbs_[k][nz].i.clear();
 				c.DAProbs_[k][nz].l.clear();
-				c.DAProbs_[k][nz].i.reserve(c.poses_[k].fov_.size()+1);
 				c.DAProbs_[k][nz].i.push_back(-5);
 				c.DAProbs_[k][nz].l.push_back(config.logKappa_);
 			}
 
+			// Bucket measurements by (uL, v). A pair passing the stereo gate has |duL| <= gate and
+			// |dv| <= gate, so only the cells around the prediction can contain it.
+			const double cellSize = stereoGate / 2;
+			double umin = std::numeric_limits<double>::infinity(), vmin = umin;
+			double umax = -umin, vmax = -umin;
+			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+			{
+				auto &z = c.poses_[k].stereo_points[nz];
+				if (!std::isfinite(z.uL()) || !std::isfinite(z.v()))
+					continue;
+				umin = std::min(umin, z.uL());
+				umax = std::max(umax, z.uL());
+				vmin = std::min(vmin, z.v());
+				vmax = std::max(vmax, z.v());
+			}
+			int ncols = umax >= umin ? int((umax - umin) / cellSize) + 1 : 0;
+			int nrows = vmax >= vmin ? int((vmax - vmin) / cellSize) + 1 : 0;
+			std::vector<std::vector<int>> cells(ncols * nrows);
+			std::vector<int> octave(c.DAProbs_[k].size());
+			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+			{
+				octave[nz] = c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave;
+				auto &z = c.poses_[k].stereo_points[nz];
+				if (!std::isfinite(z.uL()) || !std::isfinite(z.v()))
+					continue;
+				cells[int((z.v() - vmin) / cellSize) * ncols + int((z.uL() - umin) / cellSize)].push_back(nz);
+			}
 
 				for(int lmFovIdx =0; lmFovIdx <c.poses_[k].fov_.size();lmFovIdx++){
 					int lmidx = c.poses_[k].fov_[lmFovIdx];
@@ -3651,46 +6288,74 @@ void print_map(const MapType & m)
 					auto point_in_camera_frame = c.poses_[k].pose.transformTo(lm.position);
 					if (point_in_camera_frame[2]<0 ){
 
-						break;
+						continue;
 					}
 
-					gtsam::StereoPoint2 predictedZ = c.camera.project(c.poses_[k].pose.transformTo(lm.position));
+					gtsam::StereoPoint2 predictedZ = c.camera.project(point_in_camera_frame);
+					if (!std::isfinite(predictedZ.uL()) || !std::isfinite(predictedZ.v()))
+						continue;
 
-					for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+					int c0 = std::clamp(std::floor((predictedZ.uL() - stereoGate - umin) / cellSize), 0.0, double(ncols));
+					int c1 = std::clamp(std::floor((predictedZ.uL() + stereoGate - umin) / cellSize), -1.0, ncols - 1.0);
+					int r0 = std::clamp(std::floor((predictedZ.v() - stereoGate - vmin) / cellSize), 0.0, double(nrows));
+					int r1 = std::clamp(std::floor((predictedZ.v() + stereoGate - vmin) / cellSize), -1.0, nrows - 1.0);
+					int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
+					for (int r = r0; r <= r1; r++)
+					for (int col = c0; col <= c1; col++)
+					for (int nz : cells[r * ncols + col])
 					{
+						auto &z = c.poses_[k].stereo_points[nz];
+						if (std::abs(z.uL() - predictedZ.uL()) > stereoGate || std::abs(z.v() - predictedZ.v()) > stereoGate)
+							continue;
 
 						double p=0.0;
 
-
-
-
-
-						int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
-						int scalediff = abs(predictedScale-c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave );
-						if(scalediff >2){
-							continue;
+						int scalediff = abs(predictedScale-octave[nz]);
+						if (multiOctave())
+						{
+							if (scalediff > 3)
+								continue;
+							p += config.scaleLogWeight_;
 						}
-						p += 20-20.0*scalediff;
+						else
+						{
+							if(scalediff >2){
+								continue;
+							}
+							p += config.scaleLogWeight_ * (1 - scalediff);
+						}
 
 						double error_scalar = (c.poses_[k].stereo_points[nz]-predictedZ).vector().norm();
 
-						if (error_scalar > 50){
+						if (error_scalar > stereoGate){
 							continue;
 						}
 
 						//int dist = ORBDescriptor::distance(lm.descriptor, c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx]);
-						double desclikelihood = lm.descriptor.likelihood(c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx] , c.poses_[k].descriptors_right[c.poses_[k].matches_left_to_right[nz].trainIdx]);
+						double desclikelihood = descLogLik(c.poses_[k], nz, lm, scalediff, true);
 						if (!std::isfinite(desclikelihood) ){
 							continue;
 						}
 						p += desclikelihood;
 
-						p += std::log(config.PD_) - std::log(1 - config.PD_);
+						if (visHMM())
+							p += visSlotLogOdds(c.poses_[k], lmFovIdx, octave[nz]);
+						else if (multiOctave())
+						{
+							p += logOddsSlotPD(c.poses_[k].fov_pd[lmFovIdx], octave[nz] - predictedScale);
+						}
+						else if (config.pdAngleTau_ > 0)
+						{
+							double pd = c.poses_[k].fov_pd[lmFovIdx];
+							p += std::log(pd / (1 - pd));
+						}
+						else
+							p += logPDOdds;
 						
 						{ 
-							 p += -0.5 * (error_scalar*error_scalar* config.stereoInfo_(0,0)); //chi2, this assumes information is a*Identity(3,3)
+							 p += -0.5 * (error_scalar*error_scalar* config.stereoInfo_(0,0) * stereoInfoScale(octave[nz])); //chi2, this assumes information is a*Identity(3,3)
 							assert(!isnan(p));
-							p += -0.5 * 3 * std::log(2 * M_PI); // 3 is dimension of measurement
+							p += logGaussNorm + 0.5 * stereoOctaveLogDet(octave[nz]);
 							assert(!isnan(p));
 
 
@@ -3700,6 +6365,9 @@ void print_map(const MapType & m)
 						}
 					
 					assert(!isnan(p));
+					if (dumpCandidates)
+						candidateDump << iteration_ << "," << k << "," << nz << "," << lmidx << "," << lm.numDetections_ << ","
+									  << error_scalar << "," << scalediff << "," << desclikelihood / ORBDescriptor::logWeightPerBit << "," << p << "\n";
 					if (p  > config.logKappa_ - 1000){
 						c.DAProbs_[k][nz].l.push_back(p);
 						c.DAProbs_[k][nz].i.push_back(lmidx);
@@ -3709,6 +6377,15 @@ void print_map(const MapType & m)
 						// avg_desc_likelihood += desclikelihood;
 					}
 				}
+
+					// cells are visited out of nz order; restore ascending nz in the reverse list
+					auto &rev = c.reverseDAProbs_[k][lmFovIdx];
+					for (int x = 1; x < rev.i.size(); x++)
+						for (int y = x; y > 0 && rev.i[y - 1] > rev.i[y]; y--)
+						{
+							std::swap(rev.i[y - 1], rev.i[y]);
+							std::swap(rev.l[y - 1], rev.l[y]);
+						}
 
 
 
@@ -3749,6 +6426,7 @@ void print_map(const MapType & m)
 
 		lm.numDetections_ = 0;
 		lm.numFoV_ = 0;
+		lm.sumLogMiss_ = 0;
 		int level = pose.keypoints_left[nl].octave;
 		const int nLevels = pose.mnScaleLevels;
 
@@ -3760,13 +6438,18 @@ void print_map(const MapType & m)
 		}
 
 		lm.mfMaxDistance = pose.point_camera_frame[numMatch].norm() * pose.mvScaleFactors[level] * 1.8;
+		lm.mfScaleRefDistance = config.predictScaleNoMargin_ ? lm.mfMaxDistance / 1.8 : lm.mfMaxDistance;
 		lm.mfMinDistance = lm.mfMaxDistance / pose.mvScaleFactors[nLevels - 1] * 0.3;
+		if (config.maxDistanceFactor_ > 0)
+			lm.mfMaxDistance = pose.point_camera_frame[numMatch].norm() * pose.mvScaleFactors[level] * config.maxDistanceFactor_;
 		pose.initial_lm_id[numMatch] = newId;
 		//pose.Z_[numMatch]->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(lm.pPoint));
 
 		// with only 2 descriptors (left,right) we can pick either one to represent the point
 		// allocating new
 		lm.descriptor = pose.descriptors_left[nl];
+		if (config.scaleDescriptors_)
+			resetScaleDesc(lm);
 		//pose.descriptors_left.row(nl).copyTo(lm.descriptor);
 
 		point_world_frame = pose.pose.transformFrom(pose.point_camera_frame[numMatch]);
@@ -3785,7 +6468,9 @@ void print_map(const MapType & m)
 
 
 
-		for (auto it:c.current_estimate){
+		for (auto it : c.current_estimate.read()){
+			if (isNavKey(it.key))
+				continue;
 			if (it.key  < c.poses_.size()){
 				c.poses_[it.key].pose =  it.value.cast<PoseType>();
 			}else{
@@ -3800,9 +6485,12 @@ void print_map(const MapType & m)
 
 
 		for (auto index: c.removed_edges){
-			auto result_lm = c.landmark_edge_indices.right.erase(index);
-			auto result_odo = c.odometry_indices.right.erase(index) ;
-			assert(result_lm || result_odo );
+			bool result_lm = c.landmark_edge_indices.eraseRight(index);
+			bool result_odo = !result_lm && c.odometry_indices.read().right.find(index) != c.odometry_indices.read().right.end()
+								  ? (c.odometry_indices.write().right.erase(index) > 0) : false;
+			bool result_imu = !result_lm && !result_odo && c.imu_indices.read().right.find(index) != c.imu_indices.read().right.end()
+								  ? (c.imu_indices.write().right.erase(index) > 0) : false;
+			assert(result_lm || result_odo || result_imu);
 		}
 		c.removed_edges.clear();
 
@@ -3814,29 +6502,31 @@ void print_map(const MapType & m)
 			}
 			auto k0 = c.new_edges.at(i)->keys()[0];
 			auto k1 = c.new_edges.at(i)->keys()[1];
-			if (k1 < c.poses_.size()){
+			if (std::dynamic_pointer_cast<gtsam::CombinedImuFactor>(c.new_edges.at(i))){
+				c.imu_indices.write().insert({{(int)k0, (int)c.new_edges.at(i)->keys()[2]}, (int)indices[i]});
+			}else if (k1 < c.poses_.size()){
 				// second key is a pose , so this is odometry
 
-				c.odometry_indices.insert( {k0 , indices[i]});
+				c.odometry_indices.write().insert( {(int)k0 , (int)indices[i]});
 
 			}else{
-				auto it = c.DA_bimap_[k0].right.find(k1);
-				assert(it != c.DA_bimap_[k0].right.end());
-				
+				// the measurement whose factor this is (several with multiOctave)
+				auto range = c.DA_bimap_[k0].right.equal_range(k1);
+				auto it = range.first;
+				assert(it != range.second);
+				for (auto r = range.first; r != range.second; ++r)
+					if (c.poses_[k0].Z_[r->second] == c.new_edges.at(i))
+					{
+						it = r;
+						break;
+					}
 
-				std::array<int , 3> association = {k0 , it->second , k1 };
+				assert(!c.landmark_edge_indices.hasRight((int)indices[i]));
+				assert(c.landmark_edge_indices.findLeft((int)k0, it->second, (int)k1) < 0);
 
-				auto it_index_left  = c.landmark_edge_indices.left.find(association);
-				auto found_index = it_index_left->second;
-				auto it_index_right  = c.landmark_edge_indices.right.find(indices[i]);
-				auto found_association = it_index_right->second;
-
-				assert( it_index_right == c.landmark_edge_indices.right.end() );
-				assert( it_index_left == c.landmark_edge_indices.left.end() );
-
-				auto result = c.landmark_edge_indices.insert({association , indices[i]});
-				
-				assert(result.second);
+				bool inserted = c.landmark_edge_indices.insert((int)k0, it->second, (int)k1, (int)indices[i]);
+				assert(inserted);
+				(void)inserted;
 			}
 		}
 		
@@ -3847,9 +6537,9 @@ void print_map(const MapType & m)
 	{
 
 		for( OrbslamMapPoint &lm:c.landmarks_){
-			
-			if ( lm.numDetections_ == 0){
-				
+
+			if ((lm.numDetections_ == 0 && !idleBirth(c, lm)) || lmGated(c, lm)){
+
 
 				Eigen::Vector3d point_world_frame;
 				point_world_frame = lm.birthPose->pose.transformFrom(lm.birthPose->point_camera_frame[lm.birthMatch]);
@@ -3899,6 +6589,7 @@ void print_map(const MapType & m)
 			c.poses_[k].depth = initial_component_.poses_[k].depth;
 			c.poses_[k].matches_left_to_right = initial_component_.poses_[k].matches_left_to_right;
 			c.poses_[k].predicted_scales = initial_component_.poses_[k].predicted_scales;
+			c.poses_[k].fov_pd = initial_component_.poses_[k].fov_pd;
 			c.poses_[k].initial_lm_id = initial_component_.poses_[k].initial_lm_id;
 			// create graph pose
 			gtsam::Pose3 pose_estimate;
@@ -3907,10 +6598,36 @@ void print_map(const MapType & m)
 			
 			if (k > 0)
 			{
-				PoseType odometry_pose; // this is just zero odom , meaning brownian motion
-				OdometryEdge::shared_ptr odo = boost::make_shared<OdometryEdge>(k-1 , k , odometry_pose , config.odom_noise);
-
-				c.odometries_.push_back(odo);
+				// lower-order model for the first frames, which lack the history
+				std::vector<double> coeffs;
+				if (config.motionModel_ == "cv" && k >= 2)
+					coeffs = {1};
+				else if (config.motionModel_ == "ca" && k >= 2)
+				{
+					double e = 1;
+					if (config.accelerationDampingTime_ > 0)
+						e = std::exp(-(c.poses_[k].stamp - c.poses_[k - 1].stamp) / config.accelerationDampingTime_);
+					if (k >= 3)
+						coeffs = {1 + e, -e};
+					else
+						coeffs = {1};
+				}
+				else if (config.motionModel_ == "cj" && k >= 2)
+				{
+					if (k >= 4)
+						coeffs = {3, -3, 1};
+					else if (k == 3)
+						coeffs = {2, -1};
+					else
+						coeffs = {1};
+				}
+				if (coeffs.empty())
+				{
+					PoseType odometry_pose; // this is just zero odom , meaning brownian motion
+					c.odometries_.push_back(std::make_shared<OdometryEdge>(k-1 , k , odometry_pose , config.odom_noise));
+				}
+				else
+					c.odometries_.push_back(std::make_shared<MotionPriorFactor>(k, coeffs, config.odom_noise));
 
 			}
 
@@ -3953,12 +6670,11 @@ void print_map(const MapType & m)
 		}
 
 		c.DA_bimap_.resize(c.numPoses_);
-		boost::bimap<int, int, boost::container::allocator<int>> empty_bimap;
+		VectorGLMBComponent6D::FrameBimap empty_bimap;
 		for (int p = 0; p < c.numPoses_; p++)
 		{
 			c.DA_bimap_[p] = empty_bimap;
 		}
-		c.prevDA_bimap_ = c.DA_bimap_;
 
 		c.DAProbs_.resize(c.numPoses_);
 		c.reverseDAProbs_.resize(c.numPoses_);
@@ -3967,14 +6683,17 @@ void print_map(const MapType & m)
 		c.removed_edges.clear();
 		c.new_edges.resize(0);
 
-		c.new_edges.push_back(c.odometries_[0]);
+		if (!config.imu_)
+			c.new_edges.push_back(c.odometries_[0]);
 		c.new_edges.addPrior(0 , c.initial_pose , config.odom_noise );
 
 		c.new_nodes.insert(0,c.poses_[0].pose);
-		c.new_nodes.insert(1,c.poses_[1].pose);
+		if (!config.imu_)
+			c.new_nodes.insert(1,c.poses_[1].pose);
+		addImuPriors(c);
 
-		c.isam_result = c.isam->update(c.new_edges, c.new_nodes, c.removed_edges);
-		c.current_estimate = c.isam->calculateBestEstimate();
+		c.isam_result = isamUpdate(c);
+		c.current_estimate.reset(isamEstimate(c));
 		loadEstimate(c);
 
 
@@ -3984,12 +6703,13 @@ void print_map(const MapType & m)
 										 Eigen::Vector3d &trans_xyz)
 	{
 
-		trans_xyz[2] = config.stereo_baseline_f / (stereo_point.uL() -stereo_point.uR() );
+		double disparity = stereo_point.uL() - stereo_point.uR();
+		trans_xyz[2] = config.stereo_baseline_f / disparity;
 		trans_xyz[0] = (stereo_point.uL() - config.camera_parameters_[0].cx) * trans_xyz[2] / config.camera_parameters_[0].fx;
 		trans_xyz[1] = (stereo_point.v() - config.camera_parameters_[0].cy) * trans_xyz[2] / config.camera_parameters_[0].fy;
 
 
-		if (trans_xyz[2] > config.stereo_init_max_depth || trans_xyz[2] < 0 || trans_xyz[2] != trans_xyz[2])
+		if (!(disparity >= config.stereo_init_min_disparity))
 		{
 			return false;
 		}
@@ -4007,7 +6727,7 @@ void print_map(const MapType & m)
 	inline void VectorGLMBSLAM6D::init(VectorGLMBComponent6D &c)
 	{
 		temp_ = config.initTemp_;
-		c.isam = boost::make_shared<gtsam::ISAM2>(config.isam2_parameters);
+		c.isam = std::make_shared<gtsam::ISAM2>(config.isam2_parameters);
 
 	}
 

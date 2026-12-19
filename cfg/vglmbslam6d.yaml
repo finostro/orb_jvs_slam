@@ -8,27 +8,31 @@ maxframe: 20000
 staticframes: 0
 
 PE: 1e-10
-logExistenceOdds: -150
-PD: 0.6
-numIterations: 2500
-numGibbs: 50
+logExistenceOdds: -3.4
+PD: 0.2
+numIterations: 2700
+numGibbs: 10
 numLandmarks: 100
 numComponents: 12
 
 maxRange: 5
-numLevenbergIterations: 2
+numLevenbergIterations: 0
 tempFactor: 0.995
-initTemp: 1000
+initTemp: 10
 birthDeathNumIter: 1
 crossoverNumIter: 13300
-numPosesToOptimize: 15
+numPosesToOptimize: 10
 
 doCrossover: false
 
 maxWeightDifference: 1e+6
+visitedPruneLogRatio: 50
+tbbMaxThreads: 1
+fovCacheTol: 0.01
+fovFreezeOld: false
 
-perturbTrans: 0.2
-perturbRot: 0.02
+perturbTrans: 0
+perturbRot: 0
 
 
 finalStateFile: optimizedState.g2o
@@ -41,37 +45,39 @@ anchorInfo:
     data: [2.10 , 0.0 , 0.0 ,
     0.0 , 2.1 , 0.0 ,
     0.0 , 0.0 , 2.01 ]
+# diagonal only (rx ry rz tx ty tz): EuRoC ground-truth frame-to-frame camera motion, covariance x5
 odomInfo:
     rows: 6
     cols: 6
-    data: [1000 , 0.0 , 0.0 , 0.0 , 0.0 , 0.0 ,
-    0.0 , 1000 , 0.0 , 0.0 , 0.0 , 0.0 ,
-    0.0 , 0.0 , 1000 , 0.0 , 0.0 , 0.0 ,
-    0.0 , 0.0 , 0.0 , 5000 , 0.0 , 0.0 ,
-    0.0 , 0.0 , 0.0 , 0.0 , 5000 , 0.0 ,
-    0.0 , 0.0 , 0.0 , 0.0 , 0.0 , 5000 ]
+    data: [699.5 , 0.0 , 0.0 , 0.0 , 0.0 , 0.0 ,
+    0.0 , 682.0 , 0.0 , 0.0 , 0.0 , 0.0 ,
+    0.0 , 0.0 , 1551.4 , 0.0 , 0.0 , 0.0 ,
+    0.0 , 0.0 , 0.0 , 257.8 , 0.0 , 0.0 ,
+    0.0 , 0.0 , 0.0 , 0.0 , 708.5 , 0.0 ,
+    0.0 , 0.0 , 0.0 , 0.0 , 0.0 , 288.9 ]
 stereoInfo:
     rows: 3
     cols: 3
     data: [1.0 , 0.0 , 0.0 ,
     0.0 , 1.0 , 0.0 ,
     0.0 , 0.0 , 1.0 ]
-logKappa: -150 #-(540+60*60)
+logKappa: -24
 
 viewingCosLimit: 0.4
 use_gui: true
-resultFolder: /home/finostro/euroc_results/V2_02_medium
-eurocFolder: /home/finostro/euroc_dataset/V2_02_medium
-eurocTimestampsFilename: /home/finostro/euroc_dataset/EuRoC_TimeStamps/V202.txt
-stereo_init_max_depth: 60.0
+resultFolder: /home/felipe-inostroza/euroc_results/V2_02_medium
+eurocFolder: /run/media/felipe-inostroza/KINGSTON/euroc_dataset/V2_02_medium
+eurocTimestampsFilename: /run/media/felipe-inostroza/KINGSTON/euroc_dataset/EuRoC_TimeStamps/V202.txt
+stereo_init_min_disparity: 3.0
+useRectifiedIntrinsics: true
 
 #isam2 params
 relinearizeThreshold : 0.02
-relinearizeSkip : 1
+relinearizeSkip : 5
 cacheLinearizedFactors : true
 enableDetailedResults : false
-enablePartialRelinearizationCheck : false
-keypose_skip: 5
+enablePartialRelinearizationCheck : true
+keypose_skip: 15
 
 base_link_to_cam0:
   cols: 4
@@ -123,7 +129,7 @@ camera_params:
 #--------------------------------------------------------------------------------------------
 
 # ORB Extractor: Number of features per image
-ORBextractor.nFeatures: 800
+ORBextractor.nFeatures: 300
 
 # ORB Extractor: Scale factor between levels in the scale pyramid 	
 ORBextractor.scaleFactor: 1.2
@@ -149,3 +155,30 @@ camera.principal_point:
         cols: 1
         data: [379.999 , 255.238]
 
+
+# best configuration so far (calpbt16s4dx5t: ~1.90x faster across EuRoC with ~30.4 mm mean ATE)
+predictScale: true
+predictScaleNoMargin: true
+eliminateLandmarksFirst: true
+visitedMaxEntries: 2000
+maxDistanceFactor: 1.2
+pdOctaveRatio: [0.41, 0.54, 0.63, 0.59, 0.46, 0.30, 0.18]
+mergeLM: true
+splitLM: true
+scaleDescriptors: true
+imu: true
+isamUnconstrainedOrdering: false
+fullWindowAtEnd: false
+daExtraKeyposes: 2000
+descriptorLogWeight: -0.059
+scaleLogWeight: 1.0
+isamCacheSize: 16
+isamPersistentSharing: true
+isamWindowOrdering: true
+isamGroupImuWithPose: true
+birthDeathAfterGibbs: true
+daExtraEveryN: 5
+isamNoRelinEveryN: 5
+isamNoRelinMinPose: 500
+fastMetaTol: 0.001
+visitedReverseCmp: true

@@ -36,6 +36,9 @@
 
 #include <iostream>
 #include <bitset>
+#include <cstdint>
+#include <cassert>
+#include <algorithm>
 #include <boost/math/distributions/binomial.hpp>
 #include <opencv2/core/core.hpp>
 
@@ -92,16 +95,24 @@ namespace rfs{
         return retval;
       }
 
+      inline static double logWeightPerBit = -2.0; /**< log-likelihood per differing bit, config key descriptorLogWeight */
       double likelihood(const ORBDescriptor &left, const ORBDescriptor &right){
         double d = distance(*this, left)+distance(*this, right);
         if (d > 200) return -std::numeric_limits<double>::infinity();
         static  double a = std::log(1.0/8.0);
         static  double b = std::log(7.0/8.0);
         static  double c = std::log(1.0/2.0);
-        static constexpr double f = -2.0;
-        double ret =d*f;
+        double ret =d*logWeightPerBit;
         //std::cout << d << "\n";
         return  ret;
+      }
+      /** likelihood with the per-bit weight multiplied by scale and the 200-bit cutoff divided by it; cutoff=false drops the cutoff */
+      double likelihood(const ORBDescriptor &left, const ORBDescriptor &right, double scale, bool cutoff = true){
+        if (scale == 1.0 && cutoff)
+          return likelihood(left, right);
+        double d = distance(*this, left)+distance(*this, right);
+        if (cutoff && d * scale > 200) return -std::numeric_limits<double>::infinity();
+        return d * logWeightPerBit * scale;
       }
       double falseAlarmLikelihood(){
 
@@ -112,6 +123,63 @@ namespace rfs{
         return ((a.desc^b.desc)).count();
       }
 
+      // libstdc++ bitset<256>: bit i is bit i%64 of word i/64
+      const uint64_t *words() const { static_assert(sizeof(desc) == 32); return reinterpret_cast<const uint64_t *>(&desc); }
+      uint64_t *words() { return reinterpret_cast<uint64_t *>(&desc); }
+
+      bool operator==(const ORBDescriptor &o) const { return desc == o.desc; }
+    };
+
+    /** per-bit set counts over added descriptors, bit-sliced: bit b of plane j is bit j of bit b's count */
+    struct BitCounts256
+    {
+      static constexpr int maxPlanes = 16;
+      uint64_t planes[maxPlanes][4] = {};
+      int levels = 0;
+      void add(const ORBDescriptor &d)
+      {
+        const uint64_t *w = d.words();
+        for (int i = 0; i < 4; i++)
+        {
+          uint64_t carry = w[i];
+          for (int j = 0; carry; j++)
+          {
+            assert(j < maxPlanes);
+            uint64_t t = planes[j][i] & carry;
+            planes[j][i] ^= carry;
+            carry = t;
+            levels = std::max(levels, j + 1);
+          }
+        }
+      }
+      /** bits whose count is > thr */
+      ORBDescriptor greaterThan(int thr) const
+      {
+        ORBDescriptor r;
+        int top = levels;
+        while (top < maxPlanes && (thr >> top) != 0)
+          top++;
+        if ((thr >> top) != 0)
+          return r;
+        uint64_t *out = r.words();
+        for (int i = 0; i < 4; i++)
+        {
+          uint64_t gt = 0, eq = ~0ULL;
+          for (int j = top - 1; j >= 0; j--)
+          {
+            uint64_t p = j < levels ? planes[j][i] : 0;
+            if ((thr >> j) & 1)
+              eq &= p;
+            else
+            {
+              gt |= eq & p;
+              eq &= ~p;
+            }
+          }
+          out[i] = gt;
+        }
+        return r;
+      }
     };
 
 
