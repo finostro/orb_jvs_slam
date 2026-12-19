@@ -69,7 +69,10 @@ namespace rfs
         double birthTime_;
         double maxDetectionTime;
         // creation
-        int  birthMatch;
+        int  birthMatch; /**< stereo match index in birthPose->matches_left_to_right */
+        int  birthMeas = -1; /**< stereo measurement index in birthPose->Z_ (none / additional modes) */
+        int  birthMeasL = -1; /**< left mono measurement index in birthPose->Z_ (split mode) */
+        int  birthMeasR = -1; /**< right mono measurement index in birthPose->Z_ (split mode) */
         OrbslamPose *birthPose;
 
         std::multiset<int> is_detected; /**< frame k once per associated measurement */

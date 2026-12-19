@@ -92,6 +92,40 @@ namespace rfs
             return true;
         }
 
+    uint8_t OrbslamPose::isInFrustumVis(OrbslamMapPoint *pMP, float viewingCosLimit, gtsam::StereoCamera &camera, double *predictedScale)
+    {
+        OrbslamPose::PointType point_in_camera_frame = pose.transformTo(pMP->position);
+        if (point_in_camera_frame(2) <= 0)
+            return 0;
+
+        gtsam::StereoPoint2 stereoPoint = camera.project(point_in_camera_frame);
+        if (stereoPoint.v() < mnMinY || stereoPoint.v() > mnMaxY)
+            return 0;
+
+        bool inLeft = (stereoPoint.uL() >= mnMinX && stereoPoint.uL() <= mnMaxX);
+        bool inRight = (stereoPoint.uR() >= mnMinX && stereoPoint.uR() <= mnMaxX);
+        if (!inLeft && !inRight)
+            return 0;
+
+        const float maxDistance = pMP->mfMaxDistance;
+        const float minDistance = pMP->mfMinDistance;
+        const float dist = point_in_camera_frame.norm();
+        if (dist < minDistance || dist > maxDistance)
+            return 0;
+
+        Eigen::Vector3d Pn = pMP->normalVector;
+        Eigen::Vector3d viewingVector = pMP->position - pose.translation();
+        const float viewCos = viewingVector.dot(Pn) / dist;
+        if (viewCos < viewingCosLimit)
+            return 0;
+
+        const int nPredictedLevel = pMP->predictScale(dist, this);
+        if (predictedScale != NULL)
+            *predictedScale = nPredictedLevel;
+
+        return (inLeft ? 1u : 0u) | (inRight ? 2u : 0u);
+    }
+
 OrbslamPose OrbslamPose::clone() {
 	return OrbslamPose(*this);
 }
@@ -112,6 +146,11 @@ OrbslamPose::OrbslamPose(const OrbslamPose &other): mnScaleLevels(other.mnScaleL
 		depth(other.depth),
 		matches_left_to_right(other.matches_left_to_right),
 		fov_(other.fov_),
+		fov_vis(other.fov_vis),
+		meas_type(other.meas_type),
+		meas_kp_idx(other.meas_kp_idx),
+		mono_points(other.mono_points),
+		numStereoMeas_(other.numStereoMeas_),
         pose(other.pose)
 		{
 

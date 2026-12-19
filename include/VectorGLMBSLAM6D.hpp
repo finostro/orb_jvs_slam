@@ -83,12 +83,15 @@
 
 
 #include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Cal3_S2Stereo.h>
+#include <gtsam/geometry/PinholeCamera.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/NonlinearEquality.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/slam/StereoFactor.h>
+#include <gtsam/slam/ProjectionFactor.h>
 
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/navigation/CombinedImuFactor.h>
@@ -110,6 +113,7 @@ namespace rfs
 	typedef gtsam::Point3 PointType;
 	typedef gtsam::Pose3 PoseType;
 	typedef gtsam::GenericStereoFactor<gtsam::Pose3,gtsam::Point3> StereoMeasurementEdge;
+	typedef gtsam::GenericProjectionFactor<gtsam::Pose3,gtsam::Point3,gtsam::Cal3_S2> MonoMeasurementEdge;
 	typedef gtsam::BetweenFactor<gtsam::Pose3> OdometryEdge;
 
 	static const int orb_th_low = 50;
@@ -420,6 +424,20 @@ void print_map(const MapType & m)
 			bool eliminateLandmarksFirst_ = false; /**< constrain iSAM2 to eliminate landmarks before poses */
 			bool useRectifiedIntrinsics_ = false; /**< use the rectified camera matrix P1, not the raw calibration, for projection and unprojection */
 			bool fovFreezeOld_ = false; /**< with fovCacheTol: stop re-testing visibility from keyposes before minpose (changes results) */
+
+			/** Monocular measurement mode: "none" (baseline stereo-only), "additional" (Option 1: stereo + unmatched mono), "split" (Option 2: all mono, stereo only for birth) */
+			std::string monoMode_ = "none";
+			double monoPD_ = -1.0; /**< base per-camera monocular PD (<0: default 0.1 for additional, 0.2 for split) */
+			double monoLogKappa_ = -13.0; /**< clutter log-intensity for a single 2D monocular measurement */
+			Eigen::Matrix2d monoInfo_ = Eigen::Matrix2d::Identity(); /**< 2x2 pixel information matrix for monocular factors */
+			double monoHuberK_ = -999.0; /**< Huber threshold for monocular factors (-999: inherit stereoHuberK_) */
+			double monoScaleLogWeight_ = -999.0; /**< scale log-weight per mono measurement (-999: 0.5 * scaleLogWeight_) */
+			double monoDescMaxBits_ = 100.0; /**< single-descriptor Hamming distance gate for monocular measurements */
+			double monoGate_ = 50.0; /**< 2D reprojection pixel gate for monocular candidate selection */
+			gtsam::noiseModel::Robust::shared_ptr mono_noise; /**< base 2D noise model for monocular factors */
+			std::vector<gtsam::noiseModel::Robust::shared_ptr> monoNoiseOct_; /**< 2D monocular noise per octave */
+			gtsam::Cal3_S2::shared_ptr monoCal_; /**< rectified pinhole calibration shared by left and right cameras */
+			gtsam::Pose3 rightCamPose_; /**< right rectified camera pose in left camera frame: translation (baseline, 0, 0) */
 		} config;
 
 		/**
@@ -656,9 +674,9 @@ void print_map(const MapType & m)
 				for (const auto &fac : factors)
 					if (fac)
 						for (gtsam::Key q : fac->keys())
-							(std::dynamic_pointer_cast<StereoMeasurementEdge>(fac) ? count[q].first : count[q].second)++;
+							((std::dynamic_pointer_cast<StereoMeasurementEdge>(fac) || std::dynamic_pointer_cast<MonoMeasurementEdge>(fac)) ? count[q].first : count[q].second)++;
 				f << "iteration " << iteration_ << " window " << minpose_ << " " << maxpose_ << " key " << key << " numPoses " << c.poses_.size()
-				  << " inLin " << lin.exists(key) << " stereo " << count[key].first << " other " << count[key].second
+				  << " inLin " << lin.exists(key) << " meas " << count[key].first << " other " << count[key].second
 				  << " newEdges " << c.new_edges.size() << " removed " << c.removed_edges.size() << "\n";
 				bool isLm = key >= c.poses_.size();
 				if (isNavKey(key))
@@ -670,7 +688,8 @@ void print_map(const MapType & m)
 					if (!fac || std::find(fac->keys().begin(), fac->keys().end(), key) == fac->keys().end())
 						continue;
 					auto st = std::dynamic_pointer_cast<StereoMeasurementEdge>(fac);
-					if (!st)
+					auto mn = std::dynamic_pointer_cast<MonoMeasurementEdge>(fac);
+					if (!st && !mn)
 					{
 						f << "  other keys";
 						for (gtsam::Key q : fac->keys())
@@ -678,11 +697,14 @@ void print_map(const MapType & m)
 						f << "\n";
 						continue;
 					}
-					gtsam::Key k = st->keys()[0], l = st->keys()[1];
-					f << "  stereo pose " << k << " lm " << l << " z " << st->measured().uL() << " " << st->measured().uR() << " " << st->measured().v()
-					  << " poseFactors " << count[k].first << "+" << count[k].second << " lmFactors " << count[l].first;
+					gtsam::Key k = fac->keys()[0], l = fac->keys()[1];
+					if (st)
+						f << "  stereo pose " << k << " lm " << l << " z " << st->measured().uL() << " " << st->measured().uR() << " " << st->measured().v();
+					else
+						f << "  mono" << (mn->body_P_sensor() ? "R" : "L") << " pose " << k << " lm " << l << " z " << mn->measured().x() << " " << mn->measured().y();
+					f << " poseFactors " << count[k].first << "+" << count[k].second << " lmFactors " << count[l].first;
 					if (lin.exists(k) && lin.exists(l))
-						f << " pCam " << lin.at<gtsam::Pose3>(k).transformTo(lin.at<gtsam::Point3>(l)).transpose() << " err " << st->error(lin);
+						f << " pCam " << lin.at<gtsam::Pose3>(k).transformTo(lin.at<gtsam::Point3>(l)).transpose() << " err " << fac->error(lin);
 					// state before this update: what the sampler used (poses_/landmarks_) and the last iSAM2 estimate
 					const auto &lm = c.landmarks_[l - c.landmarks_[0].id];
 					bool isNew = false;
@@ -703,7 +725,7 @@ void print_map(const MapType & m)
 			return config.isamDogleg_ > 0 ? c.isam->calculateEstimate() : c.isam->calculateBestEstimate();
 		}
 
-		/** information on a landmark's position from its associated stereo measurements, poses held fixed; minDepth is its smallest depth in those cameras */
+		/** information on a landmark's position from its associated stereo/mono measurements, poses held fixed; minDepth is its smallest depth in those cameras */
 		Eigen::Matrix3d landmarkInfo(VectorGLMBComponent6D &c, const OrbslamMapPoint &lm, double &minDepth)
 		{
 			Eigen::Matrix3d info = Eigen::Matrix3d::Zero();
@@ -711,19 +733,45 @@ void print_map(const MapType & m)
 			for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
 			{
 				int k = *kIt;
-				gtsam::Matrix36 Hpose;
-				gtsam::Matrix3 J;
-				try
-				{
-					gtsam::StereoCamera(c.poses_[k].pose, config.cam_params).project2(lm.position, Hpose, J);
-				}
-				catch (const gtsam::StereoCheiralityException &)
-				{
-					continue;
-				}
+				auto &pose = c.poses_[k];
+				bool hasS = false, hasML = false, hasMR = false;
+				gtsam::Matrix3 JS;
+				gtsam::Matrix23 JML, JMR;
 				for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
-					info += stereoInfoScale(measOctave(c.poses_[k], r.first->second)) * (J.transpose() * config.stereoInfo_ * J);
-				minDepth = std::min(minDepth, c.poses_[k].pose.transformTo(lm.position).z());
+				{
+					int nz = r.first->second;
+					double sc = stereoInfoScale(measOctave(pose, nz));
+					MeasType mt = measType(pose, nz);
+					if (mt == MeasType::STEREO)
+					{
+						if (!hasS)
+						{
+							gtsam::Matrix36 Hpose;
+							try { gtsam::StereoCamera(pose.pose, config.cam_params).project2(lm.position, Hpose, JS); hasS = true; }
+							catch (const gtsam::StereoCheiralityException &) { continue; }
+						}
+						info += sc * (JS.transpose() * config.stereoInfo_ * JS);
+					}
+					else if (mt == MeasType::MONO_LEFT)
+					{
+						if (!hasML)
+						{
+							try { gtsam::PinholeCamera<gtsam::Cal3_S2>(pose.pose, *config.monoCal_).project(lm.position, {}, JML, {}); hasML = true; }
+							catch (const gtsam::CheiralityException &) { continue; }
+						}
+						info += sc * (JML.transpose() * config.monoInfo_ * JML);
+					}
+					else
+					{
+						if (!hasMR)
+						{
+							try { gtsam::PinholeCamera<gtsam::Cal3_S2>(pose.pose.compose(config.rightCamPose_), *config.monoCal_).project(lm.position, {}, JMR, {}); hasMR = true; }
+							catch (const gtsam::CheiralityException &) { continue; }
+						}
+						info += sc * (JMR.transpose() * config.monoInfo_ * JMR);
+					}
+				}
+				minDepth = std::min(minDepth, pose.pose.transformTo(lm.position).z());
 			}
 			return info;
 		}
@@ -752,9 +800,110 @@ void print_map(const MapType & m)
 			lm.scaleDesc.assign(1, {scaleBin(pose, pose.point_camera_frame[lm.birthMatch].norm(), pose.keypoints_left[nl].octave), pose.descriptors_left[nl]});
 		}
 
+		/** monocular mode helpers */
+		bool useMono() const { return config.monoMode_ != "none"; }
+		bool isMonoAdditional() const { return config.monoMode_ == "additional"; }
+		bool isMonoSplit() const { return config.monoMode_ == "split"; }
+		MeasType measType(const OrbslamPose &pose, int nz) const { return useMono() ? pose.meas_type[nz] : MeasType::STEREO; }
+		bool isMonoMeas(const OrbslamPose &pose, int nz) const { return useMono() && pose.meas_type[nz] != MeasType::STEREO; }
+		int numChannels() const { return isMonoAdditional() ? 3 : (isMonoSplit() ? 2 : 1); }
+		int measChannel(const OrbslamPose &pose, int nz) const
+		{
+			if (!useMono())
+				return 0;
+			MeasType mt = pose.meas_type[nz];
+			if (isMonoAdditional())
+				return static_cast<int>(mt); // 0=STEREO, 1=MONO_LEFT, 2=MONO_RIGHT
+			return mt == MeasType::MONO_LEFT ? 0 : 1; // split: 0=MONO_LEFT, 1=MONO_RIGHT
+		}
+		bool isMonoChannel(int ch) const { return isMonoSplit() ? true : (ch > 0); }
+		uint8_t channelVisBit(int ch) const
+		{
+			if (!useMono())
+				return 3;
+			if (isMonoAdditional())
+				return ch == 0 ? 3 : (ch == 1 ? 1 : 2);
+			return ch == 0 ? 1 : 2;
+		}
+		bool channelActive(int ch, uint8_t vis) const
+		{
+			uint8_t req = channelVisBit(ch);
+			return (vis & req) == req;
+		}
+		int numSlotsPerLm(const OrbslamPose &pose) const
+		{
+			if (!useMono())
+				return multiOctave() ? pose.mnScaleLevels : 1;
+			// 2 per-camera slots (left=0, right=1) per octave; in additional mode STEREO occupies both
+			return multiOctave() ? 2 * pose.mnScaleLevels : 2;
+		}
+		int measSlot(const OrbslamPose &pose, int nz) const
+		{
+			if (!useMono())
+				return multiOctave() ? measOctave(pose, nz) : 0;
+			int L = multiOctave() ? pose.mnScaleLevels : 1;
+			int o = multiOctave() ? measOctave(pose, nz) : 0;
+			MeasType mt = pose.meas_type[nz];
+			return (mt == MeasType::MONO_RIGHT ? L : 0) + o;
+		}
+		uint64_t measSlotMask(const OrbslamPose &pose, int nz) const
+		{
+			if (!useMono())
+				return 1ULL << (multiOctave() ? measOctave(pose, nz) : 0);
+			int L = multiOctave() ? pose.mnScaleLevels : 1;
+			int o = multiOctave() ? measOctave(pose, nz) : 0;
+			MeasType mt = pose.meas_type[nz];
+			if (mt == MeasType::STEREO)
+				return (1ULL << o) | (1ULL << (L + o));
+			if (mt == MeasType::MONO_LEFT)
+				return 1ULL << o;
+			return 1ULL << (L + o);
+		}
+		double measLogKappa(const OrbslamPose &pose, int nz) const { return isMonoMeas(pose, nz) ? config.monoLogKappa_ : config.logKappa_; }
+		double measScaleLogWeight(const OrbslamPose &pose, int nz) const { return isMonoMeas(pose, nz) ? config.monoScaleLogWeight_ : config.scaleLogWeight_; }
+		double monoOctaveLogDet(int octave) const { return -4 * octave * std::log(config.stereoSigmaOctaveScale_); }
+		const gtsam::noiseModel::Robust::shared_ptr &monoNoise(const OrbslamPose &pose, int nz) const { return config.monoNoiseOct_[measOctave(pose, nz)]; }
+		gtsam::NoiseModelFactor::shared_ptr makeMeasFactor(const OrbslamPose &pose, int nz, int k, int lmId) const
+		{
+			MeasType mt = measType(pose, nz);
+			if (mt == MeasType::STEREO)
+				return std::make_shared<StereoMeasurementEdge>(pose.stereo_points[nz], stereoNoise(pose, nz), k, lmId, config.cam_params);
+			if (mt == MeasType::MONO_LEFT)
+				return std::make_shared<MonoMeasurementEdge>(pose.mono_points[nz], monoNoise(pose, nz), k, lmId, config.monoCal_);
+			return std::make_shared<MonoMeasurementEdge>(pose.mono_points[nz], monoNoise(pose, nz), k, lmId, config.monoCal_, config.rightCamPose_);
+		}
+		bool isBirthMeas(const OrbslamMapPoint &lm, const OrbslamPose &pose, int nz) const
+		{
+			if (lm.birthPose != &pose)
+				return false;
+			if (isMonoSplit())
+				return nz == lm.birthMeasL || nz == lm.birthMeasR;
+			return nz == lm.birthMeas;
+		}
+
 		/** descriptor log likelihood of measurement nz for lm; gate: -inf past the cutoff (candidate selection) */
 		double descLogLik(const OrbslamPose &pose, int nz, OrbslamMapPoint &lm, int scalediff, bool gate) const
 		{
+			MeasType mt = measType(pose, nz);
+			if (mt != MeasType::STEREO)
+			{
+				const ORBDescriptor &dm = (mt == MeasType::MONO_LEFT)
+					? pose.descriptors_left[pose.meas_kp_idx[nz]]
+					: pose.descriptors_right[pose.meas_kp_idx[nz]];
+				if (!config.scaleDescriptors_ || lm.scaleDesc.empty())
+					return lm.descriptor.likelihoodMono(dm, descScale(scalediff), gate || config.descOctaveScale_.empty(), config.monoDescMaxBits_);
+				int bin = scaleBin(pose, (lm.position - pose.pose.translation()).norm(), measOctave(pose, nz));
+				const std::pair<int, ORBDescriptor> *best = &lm.scaleDesc[0];
+				for (auto &s : lm.scaleDesc)
+					if (std::abs(s.first - bin) < std::abs(best->first - bin))
+						best = &s;
+				int dS = std::min(std::abs(best->first - bin), 3);
+				double d = ORBDescriptor::distance(best->second, dm);
+				double ll = 0.5 * config.descScaleCost_[2 * dS] + config.descScaleCost_[2 * dS + 1] * ORBDescriptor::logWeightPerBit * d;
+				if (gate && ll < config.monoDescMaxBits_ * ORBDescriptor::logWeightPerBit)
+					return -std::numeric_limits<double>::infinity();
+				return ll;
+			}
 			int nl = pose.matches_left_to_right[nz].queryIdx;
 			auto &dl = pose.descriptors_left[nl];
 			auto &dr = pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx];
@@ -773,10 +922,14 @@ void print_map(const MapType & m)
 			return ll;
 		}
 		/** PD is per FoV entry (fov_pd, sumLogMiss_) */
-		bool pdPerEntry() const { return config.pdAngleTau_ > 0 || multiOctave(); }
+		bool pdPerEntry() const { return config.pdAngleTau_ > 0 || multiOctave() || useMono(); }
 		double basePD(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
 		{
 			return config.pdAngleTau_ > 0 ? pdFor(pose, lm) : config.PD_;
+		}
+		double baseMonoPD(const OrbslamPose &pose, const OrbslamMapPoint &lm) const
+		{
+			return config.pdAngleTau_ > 0 ? std::clamp(pdFor(pose, lm) * (config.monoPD_ / config.PD_), 1e-6, 1.0 - 1e-6) : config.monoPD_;
 		}
 		// PD at octave predicted + D; an association that drifted beyond +-3 keeps the +-3 value
 		double slotPD(double base, int D) const
@@ -789,6 +942,7 @@ void print_map(const MapType & m)
 			double pd, miss, odds;
 		};
 		std::array<SlotLog, 7> slotLog_{};
+		std::array<SlotLog, 7> monoSlotLog_{};
 		double logSlotPD(double base, int D) const
 		{
 			return base == config.PD_ ? slotLog_[std::clamp(D, -3, 3) + 3].pd : std::log(slotPD(base, D));
@@ -804,6 +958,21 @@ void print_map(const MapType & m)
 			double pd = slotPD(base, D);
 			return std::log(pd / (1 - pd));
 		}
+		double logMonoSlotPD(double base, int D) const
+		{
+			return base == config.monoPD_ ? monoSlotLog_[std::clamp(D, -3, 3) + 3].pd : std::log(slotPD(base, D));
+		}
+		double logMissMonoSlotPD(double base, int D) const
+		{
+			return base == config.monoPD_ ? monoSlotLog_[std::clamp(D, -3, 3) + 3].miss : std::log(1 - slotPD(base, D));
+		}
+		double logOddsMonoSlotPD(double base, int D) const
+		{
+			if (base == config.monoPD_)
+				return monoSlotLog_[std::clamp(D, -3, 3) + 3].odds;
+			double pd = slotPD(base, D);
+			return std::log(pd / (1 - pd));
+		}
 		// sum of log(1-PD) over the octaves a landmark predicted at octave s can be detected at
 		double frameLogMiss(const OrbslamPose &pose, double base, int s) const
 		{
@@ -812,9 +981,38 @@ void print_map(const MapType & m)
 				m += logMissSlotPD(base, o - s);
 			return m;
 		}
+		double frameLogMissMono(const OrbslamPose &pose, double baseM, int s) const
+		{
+			double m = 0;
+			for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
+				m += logMissMonoSlotPD(baseM, o - s);
+			return m;
+		}
+		double frameLogMissVis(const OrbslamPose &pose, double baseS, double baseM, int s, uint8_t vis) const
+		{
+			double m = 0;
+			int nCh = numChannels();
+			for (int ch = 0; ch < nCh; ch++)
+			{
+				if (!channelActive(ch, vis))
+					continue;
+				if (multiOctave())
+					m += isMonoChannel(ch) ? frameLogMissMono(pose, baseM, s) : frameLogMiss(pose, baseS, s);
+				else
+					m += isMonoChannel(ch) ? std::log(1 - baseM) : std::log(1 - baseS);
+			}
+			return m;
+		}
 		int measOctave(const OrbslamPose &pose, int nz) const
 		{
-			return pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
+			if (!useMono())
+				return pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
+			MeasType mt = pose.meas_type[nz];
+			if (mt == MeasType::STEREO)
+				return pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
+			if (mt == MeasType::MONO_LEFT)
+				return pose.keypoints_left[pose.meas_kp_idx[nz]].octave;
+			return pose.keypoints_right[pose.meas_kp_idx[nz]].octave;
 		}
 		/** stereoSigmaOctaveScale: stereo noise of a measurement, its information scale and its log-det change relative to octave 0 */
 		const gtsam::noiseModel::Robust::shared_ptr &stereoNoise(const OrbslamPose &pose, int nz) const { return config.stereoNoiseOct_[measOctave(pose, nz)]; }
@@ -825,7 +1023,7 @@ void print_map(const MapType & m)
 			double dist = (lm.position - pose.pose.translation()).norm();
 			return std::clamp(int(std::ceil(std::log(lm.mfScaleRefDistance / dist) / pose.mfLogScaleFactor)), 0, pose.mnScaleLevels - 1);
 		}
-		// log(PD/(1-PD)) of a detection of lm in pose at octave
+		// log(PD/(1-PD)) of a detection of lm in pose at octave (stereo)
 		double detLogOdds(const OrbslamPose &pose, const OrbslamMapPoint &lm, int octave) const
 		{
 			double pd = basePD(pose, lm);
@@ -833,9 +1031,30 @@ void print_map(const MapType & m)
 				return logOddsSlotPD(pd, octave - geomScale(pose, lm));
 			return std::log(pd / (1 - pd));
 		}
+		// log(PD/(1-PD)) of detection nz of lm in pose (stereo or mono; in additional mode stereo excludes mono at the same octave)
+		double detLogOddsMeas(const OrbslamPose &pose, const OrbslamMapPoint &lm, int nz) const
+		{
+			int o = measOctave(pose, nz);
+			if (isMonoMeas(pose, nz))
+			{
+				double pd = baseMonoPD(pose, lm);
+				return multiOctave() ? logOddsMonoSlotPD(pd, o - geomScale(pose, lm)) : std::log(pd / (1 - pd));
+			}
+			double lo = detLogOdds(pose, lm, o);
+			if (isMonoAdditional())
+			{
+				double pdM = baseMonoPD(pose, lm);
+				lo -= 2.0 * (multiOctave() ? logMissMonoSlotPD(pdM, o - geomScale(pose, lm)) : std::log(1 - pdM));
+			}
+			return lo;
+		}
 		double fovPD(const OrbslamPose &pose, int fovIdx) const
 		{
 			return config.pdAngleTau_ > 0 ? pose.fov_pd[fovIdx] : config.PD_;
+		}
+		double fovMonoPD(const OrbslamPose &pose, int fovIdx) const
+		{
+			return config.pdAngleTau_ > 0 ? std::clamp(pose.fov_pd[fovIdx] * (config.monoPD_ / config.PD_), 1e-6, 1.0 - 1e-6) : config.monoPD_;
 		}
 		// sum of log(1-PD) over the keyposes that have lm in their FoV
 		double lmLogMiss(const OrbslamMapPoint &lm) const
@@ -851,13 +1070,19 @@ void print_map(const MapType & m)
 				return lm.sumLogMiss_ - frameLogMiss(pose, basePD(pose, lm), geomScale(pose, lm));
 			return config.pdAngleTau_ > 0 ? lm.sumLogMiss_ - std::log(1 - pdFor(pose, lm)) : (lm.numFoV_ - 1) * std::log(1 - config.PD_);
 		}
-		// call after pushing the entry's predicted scale
+		// call after pushing the entry's predicted scale (and fov_vis when useMono())
 		void addToFoV(OrbslamPose &pose, OrbslamMapPoint &lm)
 		{
 			if (!pdPerEntry())
 				return;
 			double pd = basePD(pose, lm);
 			pose.fov_pd.push_back(pd);
+			if (useMono())
+			{
+				double pdM = baseMonoPD(pose, lm);
+				lm.sumLogMiss_ += frameLogMissVis(pose, pd, pdM, pose.predicted_scales.back(), pose.fov_vis.back());
+				return;
+			}
 			lm.sumLogMiss_ += multiOctave() ? frameLogMiss(pose, pd, pose.predicted_scales.back()) : std::log(1 - pd);
 		}
 
@@ -1659,6 +1884,8 @@ void print_map(const MapType & m)
 		{
 			for (auto iter = c.DA_bimap_[k].left.begin(), iend = c.DA_bimap_[k].left.end(); iter != iend; ++iter)
 			{
+				if (isMonoMeas(c.poses_[k], iter->first))
+					continue;
 				associations.points.push_back(toPoint(c.landmarks_[iter->second - c.landmarks_[0].id].position));
 				associations.points.push_back(toPoint(c.poses_[k].pose.transformFrom(c.poses_[k].point_camera_frame[iter->first])));
 			}
@@ -1958,8 +2185,10 @@ void print_map(const MapType & m)
 							auto &lm = c.landmarks_[ lmId - c.landmarks_[0].id ];
 							lm.numDetections_--;
 							lm.eraseDetection(k);
-							if (lm.numDetections_ == 1){
-								int k_remove = * lm.is_detected.begin();
+							bool killRemaining = (lm.numDetections_ == 1) ||
+								(isMonoSplit() && lm.numDetections_ == 2 && !lm.is_detected.empty() && *lm.is_detected.begin() == *lm.is_detected.rbegin());
+							if (killRemaining){
+								int k_remove = *lm.is_detected.begin();
 								c.DA_bimap_[k_remove].right.erase(lm.id);
 								lm.is_detected.clear();
 								lm.numDetections_ = 0;
@@ -2548,6 +2777,37 @@ void print_map(const MapType & m)
 		if (node["fovFreezeOld"])
 			config.fovFreezeOld_ = node["fovFreezeOld"].as<bool>();
 
+		if (node["monoMode"])
+			config.monoMode_ = node["monoMode"].as<std::string>();
+		if (config.monoMode_ != "none" && config.monoMode_ != "additional" && config.monoMode_ != "split")
+			throw std::runtime_error("unknown monoMode " + config.monoMode_ + " (expected none, additional, or split)");
+		if (useMono() && visHMM())
+			throw std::runtime_error("visHMM is not supported with monoMode != none");
+		if (node["monoPD"])
+			config.monoPD_ = node["monoPD"].as<double>();
+		else
+			config.monoPD_ = isMonoSplit() ? 0.2 : 0.1;
+		if (node["monoLogKappa"])
+			config.monoLogKappa_ = node["monoLogKappa"].as<double>();
+		if (node["monoHuberK"])
+			config.monoHuberK_ = node["monoHuberK"].as<double>();
+		if (node["monoScaleLogWeight"])
+			config.monoScaleLogWeight_ = node["monoScaleLogWeight"].as<double>();
+		else
+			config.monoScaleLogWeight_ = 0.5 * config.scaleLogWeight_;
+		if (node["monoDescMaxBits"])
+			config.monoDescMaxBits_ = node["monoDescMaxBits"].as<double>();
+		if (node["monoGate"])
+			config.monoGate_ = node["monoGate"].as<double>();
+		if (multiOctave() && useMono())
+		{
+			for (int D = -3; D <= 3; D++)
+			{
+				double pd = slotPD(config.monoPD_, D);
+				monoSlotLog_[D + 3] = {std::log(pd), std::log(1 - pd), std::log(pd / (1 - pd))};
+			}
+		}
+
 		config.crossoverNumIter_ = node["crossoverNumIter"].as<int>();
 		config.numPosesToOptimize_ = node["numPosesToOptimize"].as<int>();
 		config.doCrossover = node["doCrossover"].as<bool>();
@@ -2607,6 +2867,30 @@ void print_map(const MapType & m)
 		for (int o = 0; o < node["ORBextractor.nLevels"].as<int>(); o++)
 			config.stereoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(stereoKernel(),
 				gtsam::noiseModel::Isotropic::Sigma(3, std::pow(config.stereoSigmaOctaveScale_, o) / sqrt(config.stereoInfo_(0, 0)))));
+
+		if (node["monoInfo"])
+		{
+			if (!YAML::convert<Eigen::Matrix2d>::decode(node["monoInfo"], config.monoInfo_))
+			{
+				std::cerr << "could not load mono info matrix \n";
+				exit(1);
+			}
+		}
+		else
+		{
+			config.monoInfo_ = config.stereoInfo_.topLeftCorner<2, 2>();
+		}
+		if (config.monoHuberK_ == -999.0)
+			config.monoHuberK_ = config.stereoHuberK_;
+		auto monoKernel = [&]() -> gtsam::noiseModel::mEstimator::Base::shared_ptr {
+			if (config.monoHuberK_ > 0)
+				return gtsam::noiseModel::mEstimator::Huber::Create(config.monoHuberK_);
+			return gtsam::noiseModel::mEstimator::Null::Create();
+		};
+		config.mono_noise = gtsam::noiseModel::Robust::Create(monoKernel(), gtsam::noiseModel::Isotropic::Sigma(2, 1.0 / sqrt(config.monoInfo_(0, 0))));
+		for (int o = 0; o < node["ORBextractor.nLevels"].as<int>(); o++)
+			config.monoNoiseOct_.push_back(gtsam::noiseModel::Robust::Create(monoKernel(),
+				gtsam::noiseModel::Isotropic::Sigma(2, std::pow(config.stereoSigmaOctaveScale_, o) / sqrt(config.monoInfo_(0, 0)))));
 
 		
 
@@ -2751,6 +3035,12 @@ void print_map(const MapType & m)
 																		config.camera_parameters_[0].cy,
 																		config.stereo_baseline);
 		}
+		config.monoCal_ = std::make_shared<gtsam::Cal3_S2>(config.cam_params->fx(),
+															config.cam_params->fy(),
+															0.0,
+															config.cam_params->px(),
+															config.cam_params->py());
+		config.rightCamPose_ = gtsam::Pose3(gtsam::Rot3(), gtsam::Point3(config.stereo_baseline, 0.0, 0.0));
 
         
         std::cout << "config.camera_parameters_[1].cv_c0_to_camera: "
@@ -2976,9 +3266,9 @@ void print_map(const MapType & m)
 					}
 				}
 				f << "k,nZ,lm,detected,numDet,numFoV,birthK,depth,cosView,predScale,octave\n";
-				// one row per stereo measurement of a keypose; lm is -1 when it is unassociated (clutter)
+				// one row per measurement of a keypose; lm is -1 when it is unassociated (clutter)
 				std::ofstream fz(config.resultFolder + "/measurements.csv");
-				fz << "k,nz,uL,uR,v,octave,lm,descDist,errPx,scaleDiff\n";
+				fz << "k,nz,uL,uR,v,octave,lm,descDist,errPx,scaleDiff,type\n";
 				for (int k = 0; k < maxpose_; k++)
 				{
 					auto &pose = best->poses_[k];
@@ -2989,26 +3279,56 @@ void print_map(const MapType & m)
 						fovIndex[pose.fov_[n]] = n;
 					for (int nz = 0; nz < pose.Z_.size(); nz++)
 					{
-						int octave = pose.keypoints_left[pose.matches_left_to_right[nz].queryIdx].octave;
-						auto &z = pose.stereo_points[nz];
-						fz << k << "," << nz << "," << z.uL() << "," << z.uR() << "," << z.v() << "," << octave;
+						MeasType mt = measType(pose, nz);
+						int octave = measOctave(pose, nz);
+						const char *tstr = mt == MeasType::STEREO ? "S" : (mt == MeasType::MONO_LEFT ? "ML" : "MR");
+						if (mt == MeasType::STEREO)
+						{
+							auto &z = pose.stereo_points[nz];
+							fz << k << "," << nz << "," << z.uL() << "," << z.uR() << "," << z.v() << "," << octave;
+						}
+						else if (mt == MeasType::MONO_LEFT)
+						{
+							auto &z = pose.mono_points[nz];
+							fz << k << "," << nz << "," << z.x() << ",-1," << z.y() << "," << octave;
+						}
+						else
+						{
+							auto &z = pose.mono_points[nz];
+							fz << k << "," << nz << ",-1," << z.x() << "," << z.y() << "," << octave;
+						}
 						auto assoc = best->DA_bimap_[k].left.find(nz);
 						if (assoc == best->DA_bimap_[k].left.end())
 						{
-							fz << ",-1,,,\n";
+							fz << ",-1,,,," << tstr << "\n";
 							continue;
 						}
 						auto &lm = best->landmarks_[assoc->second - best->landmarks_[0].id];
 						Eigen::Vector3d pCam = pose.pose.transformTo(lm.position);
 						auto fovIt = fovIndex.find(lm.id);
-						fz << "," << lm.id << ","
-						   << lm.descriptor.likelihood(pose.descriptors_left[pose.matches_left_to_right[nz].queryIdx], pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]) / ORBDescriptor::logWeightPerBit << ",";
+						double descBits = 0;
+						if (mt == MeasType::STEREO)
+							descBits = ORBDescriptor::distance(lm.descriptor, pose.descriptors_left[pose.matches_left_to_right[nz].queryIdx]) +
+									   ORBDescriptor::distance(lm.descriptor, pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]);
+						else if (mt == MeasType::MONO_LEFT)
+							descBits = ORBDescriptor::distance(lm.descriptor, pose.descriptors_left[pose.meas_kp_idx[nz]]);
+						else
+							descBits = ORBDescriptor::distance(lm.descriptor, pose.descriptors_right[pose.meas_kp_idx[nz]]);
+						fz << "," << lm.id << "," << descBits << ",";
 						if (pCam.z() > 0)
-							fz << (z - best->camera.project(pCam)).vector().norm();
+						{
+							auto pred = best->camera.project(pCam);
+							if (mt == MeasType::STEREO)
+								fz << (pose.stereo_points[nz] - pred).vector().norm();
+							else if (mt == MeasType::MONO_LEFT)
+								fz << (pose.mono_points[nz] - gtsam::Point2(pred.uL(), pred.v())).norm();
+							else
+								fz << (pose.mono_points[nz] - gtsam::Point2(pred.uR(), pred.v())).norm();
+						}
 						fz << ",";
 						if (fovIt != fovIndex.end())
 							fz << std::abs(pose.predicted_scales[fovIt->second] - octave);
-						fz << "\n";
+						fz << "," << tstr << "\n";
 					}
 					for (int n = 0; n < pose.fov_.size(); n++)
 					{
@@ -3023,7 +3343,7 @@ void print_map(const MapType & m)
 						  << lm.birthPose->id << "," << pCam.norm() << ","
 						  << (pose.pose.rotation() * pCam).normalized().dot((lm.birthPose->pose.rotation() * pBirth).normalized()) << ","
 						  << pose.predicted_scales[n] << ","
-						  << (detected ? pose.keypoints_left[pose.matches_left_to_right[assoc->second].queryIdx].octave : -1) << "\n";
+						  << (detected ? measOctave(pose, assoc->second) : -1) << "\n";
 					}
 				}
 			}
@@ -3506,7 +3826,7 @@ void print_map(const MapType & m)
 				{
 					if(ng%2==0){
 						expectedChange += sampleDA(c);
-					}else if (multiOctave()){
+					}else if (multiOctave() || useMono()){
 						// reverseSampleDA gives a landmark at most one measurement per frame
 						sampleDA(c);
 					}else{
@@ -3795,65 +4115,136 @@ void print_map(const MapType & m)
 				}
 				if (selectedDA < 0)
 				{
-					kappa_logw += config.logKappa_;
+					kappa_logw += measLogKappa(c.poses_[k], nz);
 				}
 				else
 				{
-					info_logw +=
-						-0.5 * (3 * std::log(2 * M_PI) - (std::log(config.stereoInfo_.determinant()) + stereoOctaveLogDet(measOctave(c.poses_[k], nz))));
-					
+					const int oct = measOctave(c.poses_[k], nz);
+					if (isMonoMeas(c.poses_[k], nz))
+						info_logw += -0.5 * (2 * std::log(2 * M_PI) - (std::log(config.monoInfo_.determinant()) + monoOctaveLogDet(oct)));
+					else
+						info_logw += -0.5 * (3 * std::log(2 * M_PI) - (std::log(config.stereoInfo_.determinant()) + stereoOctaveLogDet(oct)));
 
-
-						auto &lm = c.landmarks_[selectedDA - c.landmarks_[0].id];
-						int lmFovIdx =-1;
-						for (int n=0;n< c.poses_[k].fov_.size();n++){
-							if(c.poses_[k].fov_[n]==lm.id){
-								lmFovIdx=n;
-								break;
-							}
-						}
-						assert(lmFovIdx>=0);
-						assert(c.poses_[k].predicted_scales.size() == c.poses_[k].fov_.size() );
-						if (lmFovIdx<0){
-							// std::cout << "ERROR lmid: " << lm.id << "\n";
-							// std::cout << "k: " << k << "\n";
-							// std::cout << "fov: ";
-							// for (int kk:c.poses_[k].fov_) {
-							// 	std::cout << kk << "  ";
-							// 	}
-							// std::cout << "\n";
-							scale_logw += -std::numeric_limits<double>::infinity();
-						}
-						int scalediff = 0;
-						if (lmFovIdx >= 0)
+					auto &lm = c.landmarks_[selectedDA - c.landmarks_[0].id];
+					int lmFovIdx = -1;
+					for (int n = 0; n < c.poses_[k].fov_.size(); n++)
+					{
+						if (c.poses_[k].fov_[n] == lm.id)
 						{
-							int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
-							scalediff = abs(predictedScale-c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave );
-
-							scale_logw += multiOctave() ? config.scaleLogWeight_ : config.scaleLogWeight_ * (1 - scalediff);
+							lmFovIdx = n;
+							break;
 						}
-						//int dist = ORBDescriptor::distance(lm.descriptor, c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx]);
-						double desclikelihood = descLogLik(c.poses_[k], nz, lm, scalediff, false);
-
-						descriptor_logw += desclikelihood;
-						if (!std::isfinite(descriptor_logw)){
-							// for (int kk:lm.is_in_fov_){
-							// 	auto it = c.DA_bimap_[kk].right.find(lm.id);
-							// 	if (it != c.DA_bimap_[kk].right.end()){
-							// 		std::cout << "k " << kk << " nz  " <<it->second << "\n";
-							// 	}
-							// }
-							std::cout << "bad descriptor likelihood   \n";
-							// assert(0);
-							// exit(1);
-						}
-
-
+					}
+					assert(lmFovIdx >= 0);
+					assert(c.poses_[k].predicted_scales.size() == c.poses_[k].fov_.size());
+					if (lmFovIdx < 0)
+					{
+						scale_logw += -std::numeric_limits<double>::infinity();
+					}
+					int scalediff = 0;
+					if (lmFovIdx >= 0)
+					{
+						int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
+						scalediff = abs(predictedScale - oct);
+						double sw = measScaleLogWeight(c.poses_[k], nz);
+						scale_logw += multiOctave() ? sw : sw * (1 - scalediff);
+					}
+					double desclikelihood = descLogLik(c.poses_[k], nz, lm, scalediff, false);
+					descriptor_logw += desclikelihood;
+					if (!std::isfinite(descriptor_logw))
+					{
+						std::cout << "bad descriptor likelihood   \n";
+					}
 				}
 			}
 
 			if (visHMM())
 				continue;
+			if (useMono())
+			{
+				for (int lm = 0; lm < c.poses_[k].fov_.size(); lm++)
+				{
+					const double baseS = fovPD(c.poses_[k], lm);
+					const double baseM = fovMonoPD(c.poses_[k], lm);
+					const int s = c.poses_[k].predicted_scales[lm];
+					const uint8_t vis = c.poses_[k].fov_vis[lm];
+					const bool inL = (vis & 1) != 0, inR = (vis & 2) != 0, inS = inL && inR;
+					const bool exists = c.landmarks_[c.poses_[k].fov_[lm] - c.landmarks_[0].id].numDetections_ > 0;
+					if (multiOctave())
+					{
+						uint32_t detS = 0, detL = 0, detR = 0;
+						for (auto r = c.DA_bimap_[k].right.equal_range(c.poses_[k].fov_[lm]); r.first != r.second; ++r.first)
+						{
+							MeasType mt = measType(c.poses_[k], r.first->second);
+							int o = measOctave(c.poses_[k], r.first->second);
+							if (mt == MeasType::STEREO)
+							{
+								detS |= (1u << o);
+								detL |= (1u << o);
+								detR |= (1u << o);
+								pd_logw += logSlotPD(baseS, o - s);
+							}
+							else if (mt == MeasType::MONO_LEFT)
+							{
+								detL |= (1u << o);
+								pd_logw += logMonoSlotPD(baseM, o - s);
+							}
+							else
+							{
+								detR |= (1u << o);
+								pd_logw += logMonoSlotPD(baseM, o - s);
+							}
+						}
+						if (exists)
+						{
+							for (int o = std::max(0, s - 3); o <= std::min(c.poses_[k].mnScaleLevels - 1, s + 3); o++)
+							{
+								if (detS & (1u << o))
+									continue; // stereo detection at octave o excludes mono misses at octave o
+								if (isMonoAdditional() && inS)
+									pd_logw += logMissSlotPD(baseS, o - s);
+								if (inL && !(detL & (1u << o)))
+									pd_logw += logMissMonoSlotPD(baseM, o - s);
+								if (inR && !(detR & (1u << o)))
+									pd_logw += logMissMonoSlotPD(baseM, o - s);
+							}
+						}
+					}
+					else
+					{
+						bool detS = false, detL = false, detR = false;
+						for (auto r = c.DA_bimap_[k].right.equal_range(c.poses_[k].fov_[lm]); r.first != r.second; ++r.first)
+						{
+							MeasType mt = measType(c.poses_[k], r.first->second);
+							if (mt == MeasType::STEREO)
+							{
+								detS = detL = detR = true;
+								pd_logw += std::log(baseS);
+							}
+							else if (mt == MeasType::MONO_LEFT)
+							{
+								detL = true;
+								pd_logw += std::log(baseM);
+							}
+							else
+							{
+								detR = true;
+								pd_logw += std::log(baseM);
+							}
+						}
+						if (exists && !detS)
+						{
+							if (isMonoAdditional() && inS)
+								pd_logw += std::log(1 - baseS);
+							if (inL && !detL)
+								pd_logw += std::log(1 - baseM);
+							if (inR && !detR)
+								pd_logw += std::log(1 - baseM);
+						}
+					}
+				}
+				continue;
+			}
 			if (multiOctave())
 			{
 				for (int lm = 0; lm < c.poses_[k].fov_.size(); lm++)
@@ -3947,10 +4338,22 @@ void print_map(const MapType & m)
 					for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
 					{
 						int nz = r.first->second;
-						auto &noise = stereoNoise(c.poses_[k], nz);
-						StereoMeasurementEdge f(c.poses_[k].stereo_points[nz], noise, k, lm.id, config.cam_params);
-						gtsam::Vector e = f.evaluateError(c.poses_[k].pose, lm.position, nullptr, nullptr);
-						chi_logw -= noise->loss(noise->squaredMahalanobisDistance(e));
+						MeasType mt = measType(c.poses_[k], nz);
+						if (mt == MeasType::STEREO)
+						{
+							auto &noise = stereoNoise(c.poses_[k], nz);
+							StereoMeasurementEdge f(c.poses_[k].stereo_points[nz], noise, k, lm.id, config.cam_params);
+							gtsam::Vector e = f.evaluateError(c.poses_[k].pose, lm.position, nullptr, nullptr);
+							chi_logw -= noise->loss(noise->squaredMahalanobisDistance(e));
+						}
+						else
+						{
+							auto &noise = monoNoise(c.poses_[k], nz);
+							std::optional<gtsam::Pose3> bps = (mt == MeasType::MONO_RIGHT) ? std::optional<gtsam::Pose3>(config.rightCamPose_) : std::nullopt;
+							MonoMeasurementEdge f(c.poses_[k].mono_points[nz], noise, k, lm.id, config.monoCal_, bps);
+							gtsam::Vector e = f.evaluateError(c.poses_[k].pose, lm.position, nullptr, nullptr);
+							chi_logw -= noise->loss(noise->squaredMahalanobisDistance(e));
+						}
 					}
 				}
 				double minDepth;
@@ -4030,14 +4433,13 @@ void print_map(const MapType & m)
 					continue;
 
 				if (c.poses_[k].Z_[iter->first]){
-					if (c.poses_[k].Z_[iter->first]->key2() == iter->second){
+					if (c.poses_[k].Z_[iter->first]->keys()[1] == (gtsam::Key)iter->second){
 						// measurement found , it should have an index
 						int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
 						assert(found_index >= 0);
 						(void)found_index;
 					}else{
-						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
+						c.poses_[k].Z_[iter->first] = makeMeasFactor(c.poses_[k], iter->first, k, iter->second);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 
 						//measurement not found , it should not have an index
@@ -4047,10 +4449,9 @@ void print_map(const MapType & m)
 					//measurement not found , it should not have an index
 					int found_index = c.landmark_edge_indices.findLeft(k, iter->first, iter->second);
 					if (found_index >= 0){
-						c.poses_[k].Z_[iter->first] = std::dynamic_pointer_cast<StereoMeasurementEdge>(c.isam->getFactorsUnsafe()[found_index] );
+						c.poses_[k].Z_[iter->first] = std::dynamic_pointer_cast<gtsam::NoiseModelFactor>(c.isam->getFactorsUnsafe()[found_index] );
 					}else{
-						c.poses_[k].Z_[iter->first] = std::make_shared<StereoMeasurementEdge>(
-							c.poses_[k].stereo_points[iter->first], stereoNoise(c.poses_[k], iter->first), k, iter->second , config.cam_params);
+						c.poses_[k].Z_[iter->first] = makeMeasFactor(c.poses_[k], iter->first, k, iter->second);
 						c.new_edges.push_back(c.poses_[k].Z_[iter->first]);
 					}
 				}
@@ -4191,16 +4592,16 @@ void print_map(const MapType & m)
 				int n = c.DA_bimap_[k].right.count(lm.id);
 				numdet += n;
 				assert(lm.is_detected.count(k) == n);
-				assert(n <= 1 || multiOctave());
+				assert(n <= 1 || multiOctave() || useMono());
 				if (n > 1)
 				{
-					// at most one measurement per octave
-					int seen = 0;
+					// at most one measurement per (camera, octave) slot (STEREO occupies both left & right in additional mode)
+					uint64_t seen = 0;
 					for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
 					{
-						int bit = 1 << measOctave(c.poses_[k], r.first->second);
-						assert(!(seen & bit));
-						seen |= bit;
+						uint64_t mask = measSlotMask(c.poses_[k], r.first->second);
+						assert(!(seen & mask));
+						seen |= mask;
 					}
 				}
 			}
@@ -4260,10 +4661,19 @@ void print_map(const MapType & m)
 			{
 				continue;
 			}
-			auto birth_it = c.DA_bimap_[lm.birthPose->id].left.find(lm.birthMatch);
-			if (birth_it != c.DA_bimap_[lm.birthPose->id].left.end()){
-				// birth measurement is associated, cannot spawn
-				continue;
+			if (isMonoSplit())
+			{
+				if (c.DA_bimap_[lm.birthPose->id].left.find(lm.birthMeasL) != c.DA_bimap_[lm.birthPose->id].left.end() ||
+					c.DA_bimap_[lm.birthPose->id].left.find(lm.birthMeasR) != c.DA_bimap_[lm.birthPose->id].left.end())
+					continue;
+			}
+			else
+			{
+				auto birth_it = c.DA_bimap_[lm.birthPose->id].left.find(lm.birthMeas);
+				if (birth_it != c.DA_bimap_[lm.birthPose->id].left.end()){
+					// birth measurement is associated, cannot spawn
+					continue;
+				}
 			}
 			//
 			//c.landmarksInitProb_[i] = c.landmarksInitProb_[i] / (c.landmarks_[i].numFoV_ * config.PD_);
@@ -4279,44 +4689,91 @@ void print_map(const MapType & m)
 				if (candidateStart.empty())
 					buildCandidates();
 				double birthL = std::numeric_limits<double>::quiet_NaN();
+				double birthR = std::numeric_limits<double>::quiet_NaN();
 				for (int e = candidateStart[i], eEnd = candidateStart[i + 1]; e < eEnd;)
 				{
 					int k = candidates[e].k;
 					if ( k == lm.birthPose->id ){
 						for (; e < eEnd && candidates[e].k == k; e++)
-							if (candidates[e].nz == lm.birthMatch)
+						{
+							if (isMonoSplit())
+							{
+								if (candidates[e].nz == lm.birthMeasL)
+									birthL = candidates[e].l;
+								else if (candidates[e].nz == lm.birthMeasR)
+									birthR = candidates[e].l;
+							}
+							else if (candidates[e].nz == lm.birthMeas)
 								birthL = candidates[e].l;
+						}
 						continue;
 					}
-					// best free measurement per octave slot (a single slot unless multiOctave)
-					const int numSlots = multiOctave() ? c.poses_[k].mnScaleLevels : 1;
-					double maxl[16];
-					int max_nz[16];
-					std::fill(maxl, maxl + numSlots, -std::numeric_limits<double>::infinity());
-					std::fill(max_nz, max_nz + numSlots, -5);
+					// best free measurement per octave slot (in additional mode choose STEREO vs MONO_LEFT+MONO_RIGHT per octave)
+					const int nOct = multiOctave() ? c.poses_[k].mnScaleLevels : 1;
+					double maxlS[16], maxlL[16], maxlR[16];
+					int maxnzS[16], maxnzL[16], maxnzR[16];
+					double maxl0S[16], maxl0L[16], maxl0R[16];
+					std::fill(maxlS, maxlS + nOct, -std::numeric_limits<double>::infinity());
+					std::fill(maxlL, maxlL + nOct, -std::numeric_limits<double>::infinity());
+					std::fill(maxlR, maxlR + nOct, -std::numeric_limits<double>::infinity());
+					std::fill(maxnzS, maxnzS + nOct, -5);
+					std::fill(maxnzL, maxnzL + nOct, -5);
+					std::fill(maxnzR, maxnzR + nOct, -5);
+					std::fill(maxl0S, maxl0S + nOct, 0.0);
+					std::fill(maxl0L, maxl0L + nOct, 0.0);
+					std::fill(maxl0R, maxl0R + nOct, 0.0);
 					for (; e < eEnd && candidates[e].k == k; e++)
 					{
 						auto &cand = candidates[e];
-						// if measurement is associated, continue
 						auto it = c.DA_bimap_[k].left.find(cand.nz);
 						if (it != c.DA_bimap_[k].left.end())
-						{
 							continue;
-						}
-						int slot = multiOctave() ? measOctave(c.poses_[k], cand.nz) : 0;
-						if (cand.l > cand.l0 && cand.l > maxl[slot])
+						if (cand.l <= cand.l0)
+							continue;
+						int o = multiOctave() ? measOctave(c.poses_[k], cand.nz) : 0;
+						MeasType mt = measType(c.poses_[k], cand.nz);
+						if (mt == MeasType::STEREO)
 						{
-							maxl[slot] = cand.l;
-							max_nz[slot] = cand.nz;
+							if (cand.l > maxlS[o]) { maxlS[o] = cand.l; maxnzS[o] = cand.nz; maxl0S[o] = cand.l0; }
+						}
+						else if (mt == MeasType::MONO_LEFT)
+						{
+							if (cand.l > maxlL[o]) { maxlL[o] = cand.l; maxnzL[o] = cand.nz; maxl0L[o] = cand.l0; }
+						}
+						else
+						{
+							if (cand.l > maxlR[o]) { maxlR[o] = cand.l; maxnzR[o] = cand.nz; maxl0R[o] = cand.l0; }
 						}
 					}
-					for (int slot = 0; slot < numSlots; slot++)
-						if (max_nz[slot]>=0){
-							c.DA_bimap_[k].insert( {max_nz[slot], c.landmarks_[i].id});
-							expectedWeightChange += maxl[slot] - config.logKappa_;
+					for (int o = 0; o < nOct; o++)
+					{
+						double gainS = maxnzS[o] >= 0 ? (maxlS[o] - maxl0S[o]) : -1.0;
+						double gainM = (maxnzL[o] >= 0 ? (maxlL[o] - maxl0L[o]) : 0.0) + (maxnzR[o] >= 0 ? (maxlR[o] - maxl0R[o]) : 0.0);
+						if (maxnzS[o] >= 0 && gainS >= gainM)
+						{
+							c.DA_bimap_[k].insert({maxnzS[o], c.landmarks_[i].id});
+							expectedWeightChange += gainS;
 							c.landmarks_[i].numDetections_++;
 							c.landmarks_[i].is_detected.insert(k);
 						}
+						else
+						{
+							if (maxnzL[o] >= 0)
+							{
+								c.DA_bimap_[k].insert({maxnzL[o], c.landmarks_[i].id});
+								expectedWeightChange += maxlL[o] - maxl0L[o];
+								c.landmarks_[i].numDetections_++;
+								c.landmarks_[i].is_detected.insert(k);
+							}
+							if (maxnzR[o] >= 0)
+							{
+								c.DA_bimap_[k].insert({maxnzR[o], c.landmarks_[i].id});
+								expectedWeightChange += maxlR[o] - maxl0R[o];
+								c.landmarks_[i].numDetections_++;
+								c.landmarks_[i].is_detected.insert(k);
+							}
+						}
+					}
 
 				}
 
@@ -4326,18 +4783,35 @@ void print_map(const MapType & m)
 				auto birth_it2 = c.DA_bimap_[kbirth].right.find(lm.id); 
 
 				if (birth_it2 == c.DA_bimap_[kbirth].right.end()){
-					if(!multiOctave() && lm.numDetections_== lm.numFoV_){
-						std::cout << termcolor::red << "adding imposssible det_:\n" << termcolor::reset;
-						printDA(c);
-						assert(0);
+					if (isMonoSplit())
+					{
+						auto rL = c.DA_bimap_[kbirth].insert({lm.birthMeasL, lm.id});
+						auto rR = c.DA_bimap_[kbirth].insert({lm.birthMeasR, lm.id});
+						assert(rL.second && rR.second);
+						lm.numDetections_ += 2;
+						lm.is_detected.insert(kbirth);
+						lm.is_detected.insert(kbirth);
+						assert(lm.numDetections_ == lm.is_detected.size());
+						if (std::isfinite(birthL))
+							expectedWeightChange += birthL - config.monoLogKappa_;
+						if (std::isfinite(birthR))
+							expectedWeightChange += birthR - config.monoLogKappa_;
 					}
-					auto result = c.DA_bimap_[kbirth].insert({lm.birthMatch, lm.id });
-					assert(result.second);
-					lm.numDetections_++;
-					lm.is_detected.insert(kbirth);
-					assert(lm.numDetections_ == lm.is_detected.size() );
-					if (std::isfinite(birthL))
-						expectedWeightChange += birthL - config.logKappa_;
+					else
+					{
+						if(!multiOctave() && !useMono() && lm.numDetections_== lm.numFoV_){
+							std::cout << termcolor::red << "adding imposssible det_:\n" << termcolor::reset;
+							printDA(c);
+							assert(0);
+						}
+						auto result = c.DA_bimap_[kbirth].insert({lm.birthMeas, lm.id });
+						assert(result.second);
+						lm.numDetections_++;
+						lm.is_detected.insert(kbirth);
+						assert(lm.numDetections_ == lm.is_detected.size() );
+						if (std::isfinite(birthL))
+							expectedWeightChange += birthL - config.logKappa_;
+					}
 				}else{
 					assert(0);
 				}
@@ -4396,7 +4870,7 @@ void print_map(const MapType & m)
 			{
 				bool clash = false;
 				for (auto r = c.DA_bimap_[k].right.equal_range(add->id); r.first != r.second; ++r.first)
-					clash = clash || !multiOctave() || measOctave(c.poses_[k], r.first->second) == measOctave(c.poses_[k], nz);
+					clash = clash || (measSlotMask(c.poses_[k], r.first->second) & measSlotMask(c.poses_[k], nz)) != 0;
 				diag->nClash += clash;
 				diag->nNotCand += !clash && !isCandidate(c, k, nz, add->id);
 			}
@@ -4435,15 +4909,37 @@ void print_map(const MapType & m)
 			int dstId = c.poses_[k].initial_lm_id[nz];
 			if (dstId < 0 || dstId == src.id || c.landmarks_[dstId - lmId0].numDetections_ > 0)
 				continue;
+			auto &dst = c.landmarks_[dstId - lmId0];
+			if (isMonoSplit())
+			{
+				// dst must receive both its left & right birth measurements from src to stay full-rank 3D
+				int kb = dst.birthPose->id;
+				auto iL = c.DA_bimap_[kb].left.find(dst.birthMeasL);
+				auto iR = c.DA_bimap_[kb].left.find(dst.birthMeasR);
+				if (iL == c.DA_bimap_[kb].left.end() || iL->second != src.id ||
+					iR == c.DA_bimap_[kb].left.end() || iR->second != src.id)
+					continue;
+			}
 			int octave = measOctave(c.poses_[k], nz);
 			std::vector<std::pair<int, int>> moves;
+			bool takesSrcBirth = false;
 			for (auto kIt = src.is_detected.begin(); kIt != src.is_detected.end(); kIt = src.is_detected.upper_bound(*kIt))
 				for (auto r = c.DA_bimap_[*kIt].right.equal_range(src.id); r.first != r.second; ++r.first)
-					if (measOctave(c.poses_[*kIt], r.first->second) == octave)
-						moves.push_back({*kIt, r.first->second});
-			if (moves.size() == src.numDetections_)
+				{
+					int mnz = r.first->second;
+					bool match = measOctave(c.poses_[*kIt], mnz) == octave;
+					if (isMonoSplit() && *kIt == dst.birthPose->id && (mnz == dst.birthMeasL || mnz == dst.birthMeasR))
+						match = true;
+					if (match)
+					{
+						if (useMono() && isBirthMeas(src, c.poses_[*kIt], mnz))
+							takesSrcBirth = true;
+						moves.push_back({*kIt, mnz});
+					}
+				}
+			if (takesSrcBirth || moves.size() == (size_t)src.numDetections_)
 				continue;
-			if (moveDetections(c, src, c.landmarks_[dstId - lmId0], moves))
+			if (moveDetections(c, src, dst, moves))
 			{
 #pragma omp atomic
 				splitCount_++;
@@ -4594,6 +5090,8 @@ void print_map(const MapType & m)
 			for (auto a = bm.left.begin(); a != bm.left.end(); ++a)
 				for (auto b = std::next(a); b != bm.left.end(); ++b)
 				{
+					if (isMonoMeas(pose, a->first) || isMonoMeas(pose, b->first))
+						continue;
 					int dO = std::abs(measOctave(pose, a->first) - measOctave(pose, b->first));
 					if (a->second == b->second || dO == 0 || (pose.stereo_points[a->first] - pose.stereo_points[b->first]).vector().norm() > 3)
 						continue;
@@ -4765,21 +5263,31 @@ void print_map(const MapType & m)
 			for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
 				for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
 				{
-					StereoMeasurementEdge e(c.poses_[*kIt].stereo_points[r.first->second], config.stereo_noise, *kIt, lm.id, config.cam_params);
-					const double si = stereoInfoScale(measOctave(c.poses_[*kIt], r.first->second));
+					auto &pose = c.poses_[*kIt];
+					int nz = r.first->second;
+					const double si = stereoInfoScale(measOctave(pose, nz));
 					gtsam::Matrix J;
 					gtsam::Vector res;
-					try
+					MeasType mt = measType(pose, nz);
+					if (mt == MeasType::STEREO)
 					{
-						res = e.evaluateError(c.poses_[*kIt].pose, lm.position, nullptr, &J);
+						StereoMeasurementEdge e(pose.stereo_points[nz], config.stereo_noise, *kIt, lm.id, config.cam_params);
+						try { res = e.evaluateError(pose.pose, lm.position, nullptr, &J); }
+						catch (const gtsam::StereoCheiralityException &) { continue; }
+						double w = config.stereo_noise->robust()->weight(std::sqrt(si * res.dot(config.stereoInfo_ * res))) * si;
+						H += w * J.transpose() * config.stereoInfo_ * J;
+						g += w * J.transpose() * config.stereoInfo_ * res;
 					}
-					catch (const gtsam::StereoCheiralityException &)
+					else
 					{
-						continue;
+						std::optional<gtsam::Pose3> bps = (mt == MeasType::MONO_RIGHT) ? std::optional<gtsam::Pose3>(config.rightCamPose_) : std::nullopt;
+						MonoMeasurementEdge e(pose.mono_points[nz], config.mono_noise, *kIt, lm.id, config.monoCal_, bps);
+						try { res = e.evaluateError(pose.pose, lm.position, nullptr, &J); }
+						catch (const gtsam::CheiralityException &) { continue; }
+						double w = config.mono_noise->robust()->weight(std::sqrt(si * res.dot(config.monoInfo_ * res))) * si;
+						H += w * J.transpose() * config.monoInfo_ * J;
+						g += w * J.transpose() * config.monoInfo_ * res;
 					}
-					double w = config.stereo_noise->robust()->weight(std::sqrt(si * res.dot(config.stereoInfo_ * res))) * si;
-					H += w * J.transpose() * config.stereoInfo_ * J;
-					g += w * J.transpose() * config.stereoInfo_ * res;
 				}
 			if (H.determinant() <= 0)
 				break;
@@ -4790,7 +5298,8 @@ void print_map(const MapType & m)
 	inline VectorGLMBSLAM6D::LmTerms VectorGLMBSLAM6D::lmTerms(VectorGLMBComponent6D &c, OrbslamMapPoint &lm)
 	{
 		LmTerms t;
-		const double info = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
+		const double infoS = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
+		const double infoM = -0.5 * (2 * std::log(2 * M_PI) - std::log(config.monoInfo_.determinant()));
 		// refit the position with poses fixed, so pre and post are compared at their own optimum
 		const gtsam::Point3 saved = lm.position;
 		refitPosition(c, lm);
@@ -4804,23 +5313,48 @@ void print_map(const MapType & m)
 				continue;
 			int fi = f - pose.fov_.begin();
 			int s = pose.predicted_scales[fi];
-			int detected = 0;
+			uint32_t detS = 0, detL = 0, detR = 0;
+			bool detSb = false, detLb = false, detRb = false;
+			const double baseS = fovPD(pose, fi);
+			const double baseM = useMono() ? fovMonoPD(pose, fi) : 0.0;
+			const uint8_t vis = useMono() ? pose.fov_vis[fi] : 3;
+			const bool inL = (vis & 1) != 0, inR = (vis & 2) != 0, inS = inL && inR;
 			for (auto r = c.DA_bimap_[k].right.equal_range(lm.id); r.first != r.second; ++r.first)
 			{
 				int nz = r.first->second;
 				int o = measOctave(pose, nz);
 				int scalediff = std::abs(s - o);
+				MeasType mt = measType(pose, nz);
+				bool mono = mt != MeasType::STEREO;
 				t.n++;
-				t.info += info + 0.5 * stereoOctaveLogDet(o);
-				t.scale += multiOctave() ? config.scaleLogWeight_ : config.scaleLogWeight_ * (1 - scalediff);
+				t.info += mono ? (infoM + 0.5 * monoOctaveLogDet(o)) : (infoS + 0.5 * stereoOctaveLogDet(o));
+				double sw = measScaleLogWeight(pose, nz);
+				t.scale += multiOctave() ? sw : sw * (1 - scalediff);
 				t.desc += descLogLik(pose, nz, lm, scalediff, false);
-				auto &noise = config.stereoNoiseOct_[o];
-				StereoMeasurementEdge e(pose.stereo_points[nz], noise, k, lm.id, config.cam_params);
-				t.chi -= noise->loss(noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
+				if (mono)
+				{
+					auto &noise = config.monoNoiseOct_[o];
+					std::optional<gtsam::Pose3> bps = (mt == MeasType::MONO_RIGHT) ? std::optional<gtsam::Pose3>(config.rightCamPose_) : std::nullopt;
+					MonoMeasurementEdge e(pose.mono_points[nz], noise, k, lm.id, config.monoCal_, bps);
+					t.chi -= noise->loss(noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
+				}
+				else
+				{
+					auto &noise = config.stereoNoiseOct_[o];
+					StereoMeasurementEdge e(pose.stereo_points[nz], noise, k, lm.id, config.cam_params);
+					t.chi -= noise->loss(noise->squaredMahalanobisDistance(e.evaluateError(pose.pose, lm.position, nullptr, nullptr)));
+				}
 				if (multiOctave())
 				{
-					detected |= 1 << o;
-					t.pd += logSlotPD(pose.fov_pd[fi], o - s);
+					if (mt == MeasType::STEREO) { detS |= (1u << o); detL |= (1u << o); detR |= (1u << o); t.pd += logSlotPD(baseS, o - s); }
+					else if (mt == MeasType::MONO_LEFT) { detL |= (1u << o); t.pd += logMonoSlotPD(baseM, o - s); }
+					else { detR |= (1u << o); t.pd += logMonoSlotPD(baseM, o - s); }
+				}
+				else
+				{
+					if (mt == MeasType::STEREO) { detSb = detLb = detRb = true; t.pd += std::log(baseS); }
+					else if (mt == MeasType::MONO_LEFT) { detLb = true; t.pd += std::log(baseM); }
+					else { detRb = true; t.pd += std::log(baseM); }
 				}
 			}
 			if (lm.numDetections_ == 0)
@@ -4828,13 +5362,32 @@ void print_map(const MapType & m)
 			if (multiOctave())
 			{
 				for (int o = std::max(0, s - 3); o <= std::min(pose.mnScaleLevels - 1, s + 3); o++)
-					if (!(detected & (1 << o)))
-						t.miss += logMissSlotPD(pose.fov_pd[fi], o - s);
+				{
+					if (detS & (1u << o))
+						continue;
+					if (!isMonoSplit() && inS)
+						t.miss += logMissSlotPD(baseS, o - s);
+					if (useMono())
+					{
+						if (inL && !(detL & (1u << o)))
+							t.miss += logMissMonoSlotPD(baseM, o - s);
+						if (inR && !(detR & (1u << o)))
+							t.miss += logMissMonoSlotPD(baseM, o - s);
+					}
+				}
 			}
-			else if (c.DA_bimap_[k].right.count(lm.id) > 0)
-				t.pd += std::log(fovPD(pose, fi));
-			else
-				t.miss += std::log(1 - fovPD(pose, fi));
+			else if (!detSb)
+			{
+				if (!isMonoSplit() && inS)
+					t.miss += std::log(1 - baseS);
+				if (useMono())
+				{
+					if (inL && !detLb)
+						t.miss += std::log(1 - baseM);
+					if (inR && !detRb)
+						t.miss += std::log(1 - baseM);
+				}
+			}
 		}
 		if (lm.numDetections_ > 0)
 		{
@@ -4851,27 +5404,44 @@ void print_map(const MapType & m)
 	inline int VectorGLMBSLAM6D::buildScaleDesc(const VectorGLMBComponent6D &c, const std::vector<std::pair<int, int>> &meas, const std::vector<int> &bins,
 												std::vector<std::pair<int, ORBDescriptor>> &out, int &modeN) const
 	{
-		thread_local std::vector<int> ub, n;
+		thread_local std::vector<int> ub, n, nDesc;
 		thread_local std::vector<BitCounts256> cnt;
 		ub.assign(bins.begin(), bins.end());
 		std::sort(ub.begin(), ub.end());
 		ub.erase(std::unique(ub.begin(), ub.end()), ub.end());
 		n.assign(ub.size(), 0);
+		nDesc.assign(ub.size(), 0);
 		cnt.assign(ub.size(), BitCounts256());
 		for (size_t j = 0; j < meas.size(); j++)
 		{
 			int b = std::lower_bound(ub.begin(), ub.end(), bins[j]) - ub.begin();
 			auto &pose = c.poses_[meas[j].first];
-			auto &m = pose.matches_left_to_right[meas[j].second];
+			int nz = meas[j].second;
 			n[b]++;
-			cnt[b].add(pose.descriptors_left[m.queryIdx]);
-			cnt[b].add(pose.descriptors_right[m.trainIdx]);
+			MeasType mt = measType(pose, nz);
+			if (mt == MeasType::STEREO)
+			{
+				auto &m = pose.matches_left_to_right[nz];
+				cnt[b].add(pose.descriptors_left[m.queryIdx]);
+				cnt[b].add(pose.descriptors_right[m.trainIdx]);
+				nDesc[b] += 2;
+			}
+			else if (mt == MeasType::MONO_LEFT)
+			{
+				cnt[b].add(pose.descriptors_left[pose.meas_kp_idx[nz]]);
+				nDesc[b] += 1;
+			}
+			else
+			{
+				cnt[b].add(pose.descriptors_right[pose.meas_kp_idx[nz]]);
+				nDesc[b] += 1;
+			}
 		}
 		out.clear();
 		int mode = 0;
 		for (size_t b = 0; b < ub.size(); b++)
 		{
-			out.push_back({ub[b], cnt[b].greaterThan(n[b])});
+			out.push_back({ub[b], cnt[b].greaterThan(nDesc[b] / 2)});
 			if (n[b] > n[mode])
 				mode = b;
 		}
@@ -4890,7 +5460,7 @@ void print_map(const MapType & m)
 			for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
 			{
 				auto &pose = c.poses_[*kIt];
-				int level = pose.keypoints_left[pose.matches_left_to_right[r.first->second].queryIdx].octave;
+				int level = measOctave(pose, r.first->second);
 				double depth = (lm.position - pose.pose.translation()).norm();
 				meas.push_back({*kIt, r.first->second});
 				bins.push_back(scaleBin(pose, depth, level));
@@ -4917,20 +5487,27 @@ void print_map(const MapType & m)
 
 	inline bool VectorGLMBSLAM6D::moveDetections(VectorGLMBComponent6D &c, OrbslamMapPoint &src, OrbslamMapPoint &dst, const std::vector<std::pair<int, int>> &moves, bool relaxed)
 	{
-		auto inFoV = [&](int k)
+		auto inFoV = [&](int k, int nz)
 		{
+			if (k < daMinpose_ || k >= maxpose_)
+				return false;
 			auto &fov = c.poses_[k].fov_;
-			return k >= daMinpose_ && k < maxpose_ && std::find(fov.begin(), fov.end(), dst.id) != fov.end();
+			auto f = std::find(fov.begin(), fov.end(), dst.id);
+			if (f == fov.end())
+				return false;
+			if (!useMono())
+				return true;
+			return channelActive(measChannel(c.poses_[k], nz), c.poses_[k].fov_vis[f - fov.begin()]);
 		};
 		auto clashes = [&](int k, int nz)
 		{
 			for (auto r = c.DA_bimap_[k].right.equal_range(dst.id); r.first != r.second; ++r.first)
-				if (!multiOctave() || measOctave(c.poses_[k], r.first->second) == measOctave(c.poses_[k], nz))
+				if ((measSlotMask(c.poses_[k], r.first->second) & measSlotMask(c.poses_[k], nz)) != 0)
 					return true;
 			return false;
 		};
 		for (auto [k, nz] : moves)
-			if (!clashes(k, nz) && !(relaxed ? inFoV(k) : isCandidate(c, k, nz, dst.id)))
+			if (!clashes(k, nz) && !(relaxed ? inFoV(k, nz) : isCandidate(c, k, nz, dst.id)))
 				return false;
 		for (auto [k, nz] : moves)
 		{
@@ -4974,6 +5551,18 @@ void print_map(const MapType & m)
 			{
 				auto &lm = c.landmarks_[i];
 				c.landmarksResetProb_[i] = lm.numDetections_ * config.logKappa_ - lm.visLogLik_ - config.logExistenceOdds;
+			}
+			else if (useMono())
+			{
+				auto &lm = c.landmarks_[i];
+				double logKappaDet = 0, logPDOddsDet = 0;
+				for (auto kIt = lm.is_detected.begin(); kIt != lm.is_detected.end(); kIt = lm.is_detected.upper_bound(*kIt))
+					for (auto r = c.DA_bimap_[*kIt].right.equal_range(lm.id); r.first != r.second; ++r.first)
+					{
+						logKappaDet += measLogKappa(c.poses_[*kIt], r.first->second);
+						logPDOddsDet += detLogOddsMeas(c.poses_[*kIt], lm, r.first->second);
+					}
+				c.landmarksResetProb_[i] = logKappaDet - logPDOddsDet - lmLogMiss(lm) - config.logExistenceOdds;
 			}
 			else if (multiOctave())
 			{
@@ -5084,11 +5673,12 @@ void print_map(const MapType & m)
 		std::vector<Eigen::Vector3d> pos;
 		std::vector<double> maxD2, minD2;
 		double fx, fy, skew, cx, cy, fxb;
+		bool useMono = false;
 		Eigen::Matrix3d R;
 		Eigen::Vector3d t;
 		double minX, maxX, minY, maxY;
 
-		FrustumPrefilter(const VectorGLMBComponent6D &c, const std::vector<int> &lms)
+		FrustumPrefilter(const VectorGLMBComponent6D &c, const std::vector<int> &lms, bool mono = false) : useMono(mono)
 		{
 			const auto &K = c.camera.calibration();
 			fx = K.fx(), fy = K.fy(), skew = K.skew(), cx = K.px(), cy = K.py(), fxb = K.fx() * K.baseline();
@@ -5125,8 +5715,19 @@ void print_map(const MapType & m)
 				double x = R.col(0).dot(d), y = R.col(1).dot(d);
 				double u = (fx * x + skew * y) / z + cx;
 				double v = fy * y / z + cy;
-				if (u < minX || u > maxX || v < minY || v > maxY || u - fxb / z < minX)
+				double uR = u - fxb / z;
+				if (v < minY || v > maxY)
 					return false;
+				if (useMono)
+				{
+					if (u < minX || uR > maxX)
+						return false;
+				}
+				else
+				{
+					if (u < minX || u > maxX || uR < minX)
+						return false;
+				}
 			}
 			return true;
 		}
@@ -5135,15 +5736,17 @@ void print_map(const MapType & m)
 	/**
 	 * Bounds OrbslamPose::isInFrustum over every pose within tol of (R0, t0) (|dt| and Frobenius |dR|)
 	 * and every landmark within tol of its Ref (position, normal, min/max distance):
-	 * OUT if it is false for all of them, IN if it is true with the same predicted scale for all,
+	 * OUT if it is false for all of them, IN if it is true with the same predicted scale (and vis mask in mono) for all,
 	 * FRAGILE otherwise. Margins also cover isInFrustum's float rounding.
 	 */
 	struct FovClassifier
 	{
 		enum Result { OUT, IN, FRAGILE };
 		double fx, fy, skew, cx, cy, fxb, tol, cosLimit;
+		bool useMono = false;
 
-		FovClassifier(const VectorGLMBComponent6D &c, double tol, float viewingCosLimit) : tol(tol), cosLimit(viewingCosLimit)
+		FovClassifier(const VectorGLMBComponent6D &c, double tol, float viewingCosLimit, bool mono = false)
+			: tol(tol), cosLimit(viewingCosLimit), useMono(mono)
 		{
 			const auto &K = c.camera.calibration();
 			fx = K.fx(), fy = K.fy(), skew = K.skew(), cx = K.px(), cy = K.py(), fxb = K.fx() * K.baseline();
@@ -5180,11 +5783,26 @@ void print_map(const MapType & m)
 			double du = std::abs(fx) * bx + std::abs(skew) * by + 1e-6 * (1 + std::abs(u));
 			double dv = std::abs(fy) * by + 1e-6 * (1 + std::abs(v));
 			double duR = du + std::abs(fxb) * b1 + 1e-6 * (1 + std::abs(uR));
-			if (u + du < pose.mnMinX || u - du > pose.mnMaxX || v + dv < pose.mnMinY || v - dv > pose.mnMaxY
-				|| uR + duR < pose.mnMinX || uR - duR > pose.mnMaxX)
-				return OUT;
-			in = in && u - du >= pose.mnMinX && u + du <= pose.mnMaxX && v - dv >= pose.mnMinY && v + dv <= pose.mnMaxY
-				&& uR - duR >= pose.mnMinX && uR + duR <= pose.mnMaxX;
+			if (useMono)
+			{
+				bool outV = (v + dv < pose.mnMinY || v - dv > pose.mnMaxY);
+				bool inV = (v - dv >= pose.mnMinY && v + dv <= pose.mnMaxY);
+				bool outL = (u + du < pose.mnMinX || u - du > pose.mnMaxX);
+				bool inL = (u - du >= pose.mnMinX && u + du <= pose.mnMaxX);
+				bool outR = (uR + duR < pose.mnMinX || uR - duR > pose.mnMaxX);
+				bool inR = (uR - duR >= pose.mnMinX && uR + duR <= pose.mnMaxX);
+				if (outV || (outL && outR))
+					return OUT;
+				in = in && inV && (inL || outL) && (inR || outR);
+			}
+			else
+			{
+				if (u + du < pose.mnMinX || u - du > pose.mnMaxX || v + dv < pose.mnMinY || v - dv > pose.mnMaxY
+					|| uR + duR < pose.mnMinX || uR - duR > pose.mnMaxX)
+					return OUT;
+				in = in && u - du >= pose.mnMinX && u + du <= pose.mnMaxX && v - dv >= pose.mnMinY && v + dv <= pose.mnMaxY
+					&& uR - duR >= pose.mnMinX && uR + duR <= pose.mnMaxX;
+			}
 			if (!in)
 				return FRAGILE;
 
@@ -5462,18 +6080,35 @@ void print_map(const MapType & m)
 				  -config.logExistenceOdds);
 		std::fill(c.landmarksInitProb_.begin(), c.landmarksInitProb_.end(), config.logExistenceOdds);
 		// lmAssocStamp[slot] == stampBase+k+1  <=>  in frame k the landmark holds a measurement in that slot;
-		// one slot per landmark, or one per landmark and octave with multiOctave
-		const int numSlots = multiOctave() ? c.poses_[0].mnScaleLevels : 1;
-		auto slot = [&](int lmIndex, int k, int nz) { return lmIndex * numSlots + (numSlots > 1 ? measOctave(c.poses_[k], nz) : 0); };
+		// in additional mode, a STEREO measurement occupies both the left and right slots at its octave
+		const int numSlots = numSlotsPerLm(c.poses_[0]);
+		const int halfSlots = (useMono() && multiOctave()) ? c.poses_[0].mnScaleLevels : 1;
 		int stampBase;
 		std::vector<int> &lmAssocStamp = landmarkMarks(c.landmarks_.size() * numSlots, maxpose_, stampBase);
+		auto slotFree = [&](int lmIndex, int k, int nz, int stamp) -> bool {
+			int baseIdx = lmIndex * numSlots;
+			int s0 = measSlot(c.poses_[k], nz);
+			if (lmAssocStamp[baseIdx + s0] == stamp)
+				return false;
+			if (isMonoAdditional() && measType(c.poses_[k], nz) == MeasType::STEREO)
+				if (lmAssocStamp[baseIdx + s0 + halfSlots] == stamp)
+					return false;
+			return true;
+		};
+		auto markSlot = [&](int lmIndex, int k, int nz, int val) {
+			int baseIdx = lmIndex * numSlots;
+			int s0 = measSlot(c.poses_[k], nz);
+			lmAssocStamp[baseIdx + s0] = val;
+			if (isMonoAdditional() && measType(c.poses_[k], nz) == MeasType::STEREO)
+				lmAssocStamp[baseIdx + s0 + halfSlots] = val;
+		};
 		const int lmId0 = c.landmarks_[0].id;
 		MeasurementAssociationFlags measAssoc;
 		measAssoc.build(c, daMinpose_, maxpose_);
 		for (int k = daMinpose_; k < maxpose_; k++)
 		{
 			for (auto &assoc : c.DA_bimap_[k].left)
-				lmAssocStamp[slot(assoc.second - lmId0, k, assoc.first)] = stampBase + k + 1;
+				markSlot(assoc.second - lmId0, k, assoc.first, stampBase + k + 1);
 
 			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
 			{
@@ -5484,11 +6119,33 @@ void print_map(const MapType & m)
 				auto it = measAssoc.associated(c, k, nz) ? c.DA_bimap_[k].left.find(nz) : c.DA_bimap_[k].left.end();
 				double selectedProb;
 				int selectedDA = -5;
+				bool isBirthPairKill = false;
+				int pairOtherNz = -1;
 				if (it != c.DA_bimap_[k].left.end())
 				{
 					selectedDA = it->second;
 					auto &selectedLM = c.landmarks_[selectedDA-c.landmarks_[0].id];
-					if (selectedLM.numDetections_>1 && nz == selectedLM.birthMatch && selectedLM.birthPose == &(c.poses_[k]) ){
+					if (isMonoSplit())
+					{
+						if (selectedLM.birthPose == &(c.poses_[k]) && (nz == selectedLM.birthMeasL || nz == selectedLM.birthMeasR))
+						{
+							if (selectedLM.numDetections_ > 2)
+								continue; // birth stereo pair locked while other detections exist
+							if (selectedLM.numDetections_ == 2)
+							{
+								int other = (nz == selectedLM.birthMeasL) ? selectedLM.birthMeasR : selectedLM.birthMeasL;
+								auto oit = c.DA_bimap_[k].left.find(other);
+								if (oit != c.DA_bimap_[k].left.end() && oit->second == selectedDA)
+								{
+									isBirthPairKill = true;
+									pairOtherNz = other;
+								}
+								else
+									continue;
+							}
+						}
+					}
+					else if (selectedLM.numDetections_>1 && nz == selectedLM.birthMeas && selectedLM.birthPose == &(c.poses_[k]) ){
 						// selected this measurement spawns landmark , cannot sample
 						continue;
 
@@ -5520,10 +6177,24 @@ void print_map(const MapType & m)
 						if (c.DAProbs_[k][nz].i[a] == selectedDA)
 						{
 							probs.i.push_back(c.DAProbs_[k][nz].i[a]);
-							if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 1)
+							if (isBirthPairKill)
 							{
-								likelihood += config.logExistenceOdds + lmLogMiss(c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id]);
-								// std::cout <<" single detection: increase:  " << config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_) <<"\n";
+								double otherL = config.monoLogKappa_;
+								if (pairOtherNz >= 0 && pairOtherNz < (int)c.DAProbs_[k].size())
+								{
+									for (size_t oa = 0; oa < c.DAProbs_[k][pairOtherNz].i.size(); oa++)
+										if (c.DAProbs_[k][pairOtherNz].i[oa] == selectedDA)
+										{
+											otherL = c.DAProbs_[k][pairOtherNz].l[oa];
+											break;
+										}
+								}
+								likelihood += (otherL - config.monoLogKappa_) + config.logExistenceOdds + lmLogMiss(lm);
+								probs.l.push_back(likelihood);
+							}
+							else if (lm.numDetections_ == 1)
+							{
+								likelihood += config.logExistenceOdds + lmLogMiss(lm);
 								probs.l.push_back(likelihood);
 							}
 							else
@@ -5541,27 +6212,59 @@ void print_map(const MapType & m)
 							// unborn landmark outside the birth window: reject before the bimap lookups
 							if (lm.numDetections_ == 0 && !(lm.birthTime_ < c.poses_[k].stamp && lm.birthTime_ > c.poses_[k].stamp - 1.0))
 								continue;
-							if (lmAssocStamp[slot(c.DAProbs_[k][nz].i[a] - lmId0, k, nz)] != stampBase + k + 1)
+							if (slotFree(c.DAProbs_[k][nz].i[a] - lmId0, k, nz, stampBase + k + 1))
 							{ // landmark is not already associated to another measurement
 
-								if (c.landmarks_[c.DAProbs_[k][nz].i[a] - c.landmarks_[0].id].numDetections_ == 0)
+								if (lm.numDetections_ == 0)
 								{
 									int kbirth  = lm.birthPose->id;
-									// multiOctave: the birth measurement, added below, needs its octave slot
-									bool birthSlotTaken = numSlots > 1 && k == kbirth && nz != lm.birthMatch
-										&& measOctave(c.poses_[k], nz) == measOctave(c.poses_[k], lm.birthMatch);
-									if (!birthSlotTaken && !measAssoc.associated(c, kbirth, lm.birthMatch)){ // if lm spawn measurement is associated then not sample
-										if (lm.birthTime_ < c.poses_[k].stamp
-										&& lm.birthTime_ > c.poses_[k].stamp-1.0){
-											likelihood +=
-												config.logExistenceOdds + lmLogMiss(lm);
-											// std::cout <<" 0 detection: increase:  " << config.logExistenceOdds + (c.landmarks_[c.DAProbs_[k][nz].i[a]-c.landmarks_[0].id].numFoV_)*std::log(1-config.PD_)<<"\n";
+									if (isMonoSplit())
+									{
+										if (likelihood > config.monoLogKappa_ &&
+											!measAssoc.associated(c, kbirth, lm.birthMeasL) &&
+											!measAssoc.associated(c, kbirth, lm.birthMeasR) &&
+											lm.birthTime_ < c.poses_[k].stamp &&
+											lm.birthTime_ > c.poses_[k].stamp - 1.0)
+										{
+											double birthBonus = 0.0;
+											if (kbirth >= daMinpose_ && kbirth < maxpose_)
+											{
+												auto findBirthDelta = [&](int bnz) -> double {
+													if (bnz >= 0 && bnz < (int)c.DAProbs_[kbirth].size())
+														for (size_t b = 0; b < c.DAProbs_[kbirth][bnz].i.size(); b++)
+															if (c.DAProbs_[kbirth][bnz].i[b] == lm.id)
+																return c.DAProbs_[kbirth][bnz].l[b] - config.monoLogKappa_;
+													return 0.0;
+												};
+												birthBonus = findBirthDelta(lm.birthMeasL) + findBirthDelta(lm.birthMeasR);
+											}
+											likelihood += birthBonus + config.logExistenceOdds + lmLogMiss(lm);
 											probs.i.push_back(c.DAProbs_[k][nz].i[a]);
 											probs.l.push_back(likelihood);
 											if (likelihood > maxprob)
 											{
 												maxprob = likelihood;
 												maxprobi = a;
+											}
+										}
+									}
+									else
+									{
+										// multiOctave: the birth measurement, added below, needs its slot
+										bool birthSlotTaken = numSlots > 1 && k == kbirth && nz != lm.birthMeas
+											&& (measSlotMask(c.poses_[k], nz) & measSlotMask(c.poses_[k], lm.birthMeas)) != 0;
+										if (!birthSlotTaken && !measAssoc.associated(c, kbirth, lm.birthMeas)){ // if lm spawn measurement is associated then not sample
+											if (lm.birthTime_ < c.poses_[k].stamp
+											&& lm.birthTime_ > c.poses_[k].stamp-1.0){
+												likelihood +=
+													config.logExistenceOdds + lmLogMiss(lm);
+												probs.i.push_back(c.DAProbs_[k][nz].i[a]);
+												probs.l.push_back(likelihood);
+												if (likelihood > maxprob)
+												{
+													maxprob = likelihood;
+													maxprobi = a;
+												}
 											}
 										}
 									}
@@ -5609,15 +6312,6 @@ void print_map(const MapType & m)
 				expectedWeightChange += probs.l[sample];
 				if (probs.i[sample] >= 0)
 				{
-					// c.landmarksResetProb_[probs.i[sample] -c.landmarks_[0].id] *= (P[ P.size()-1] )/P[sample];
-					/*
-					 if(probs.i[sample] != c.DAProbs_[k][nz].i[maxprobi]){
-					 c.landmarksResetProb_[probs.i[sample] -c.landmarks_[0].id] +=  c.DAProbs_[k][nz].l[maxprobi] - probs.l[sample]; //(1 )/alternativeprob;
-
-					 }else{
-					 c.landmarksResetProb_[probs.i[sample] -c.landmarks_[0].id] += probs.l[probs.l.size()-1] - probs.l[sample] ;
-					 }*/
-
 					c.landmarksResetProb_[probs.i[sample] - c.landmarks_[0].id] += std::log(
 						P[sample] / alternativeprob);
 				}
@@ -5626,13 +6320,23 @@ void print_map(const MapType & m)
 
 					if (c.DAProbs_[k][nz].i[maxlikelihoodi] >= 0)
 					{
-						// std::cout << "increasing init prob of lm " <<c.DAProbs_[k][nz].i[maxlikelihoodi] << "  by " <<maxlikelihood  << "- " << probs.l[sample]<< "\n";
-						c.landmarksInitProb_[c.DAProbs_[k][nz].i[maxlikelihoodi] - c.landmarks_[0].id] += maxlikelihood-config.logKappa_;
+						c.landmarksInitProb_[c.DAProbs_[k][nz].i[maxlikelihoodi] - c.landmarks_[0].id] += maxlikelihood - measLogKappa(c.poses_[k], nz);
 					}
 				}
 
 				if (probs.i[sample] != selectedDA)
 				{ // if selected association, change bimap
+					if (isBirthPairKill)
+					{
+						auto oit = c.DA_bimap_[k].left.find(pairOtherNz);
+						assert(oit != c.DA_bimap_[k].left.end() && oit->second == selectedDA);
+						c.DA_bimap_[k].left.erase(oit);
+						markSlot(selectedDA - lmId0, k, pairOtherNz, 0);
+						measAssoc.set(k, pairOtherNz, false);
+						auto &prev_lm = c.landmarks_[selectedDA - c.landmarks_[0].id];
+						prev_lm.numDetections_--;
+						prev_lm.eraseDetection(k);
+					}
 
 					if (probs.i[sample] >= 0)
 					{
@@ -5645,7 +6349,7 @@ void print_map(const MapType & m)
 							assert(result.second);
 							if (result.second)
 							{
-								lmAssocStamp[slot(probs.i[sample] - lmId0, k, nz)] = stampBase + k + 1;
+								markSlot(probs.i[sample] - lmId0, k, nz, stampBase + k + 1);
 								measAssoc.set(k, nz, true);
 							}
 						}
@@ -5660,8 +6364,8 @@ void print_map(const MapType & m)
 							assert(result);
 							if (result)
 							{
-								lmAssocStamp[slot(selectedDA - lmId0, k, nz)] = 0;
-								lmAssocStamp[slot(probs.i[sample] - lmId0, k, nz)] = stampBase + k + 1;
+								markSlot(selectedDA - lmId0, k, nz, 0);
+								markSlot(probs.i[sample] - lmId0, k, nz, stampBase + k + 1);
 							}
 
 							// add an log for possible landmark merge
@@ -5670,37 +6374,62 @@ void print_map(const MapType & m)
 						}
 						if (lm.numDetections_>0 ){
 							int kbirth = lm.birthPose->id;
-							
-							auto birth_it = c.DA_bimap_[kbirth].left.find(lm.birthMatch);
-							if (birth_it == c.DA_bimap_[kbirth].left.end()){
-								auto birth_it2 = c.DA_bimap_[kbirth].right.find(probs.i[sample]);
-								// multiOctave: lm may hold another octave in the birth frame; its birth slot is free (birthSlotTaken)
-								if (numSlots > 1 || birth_it2 == c.DA_bimap_[kbirth].right.end()){
-									if(!multiOctave() && lm.numDetections_== lm.numFoV_){
-										std::cout << termcolor::red << " sampling: adding imposssible det_:\n" << termcolor::reset;
-										printDA(c);
-										assert(0);
+							if (isMonoSplit())
+							{
+								auto insertBirth = [&](int bnz) {
+									auto bit = c.DA_bimap_[kbirth].left.find(bnz);
+									if (bit == c.DA_bimap_[kbirth].left.end())
+									{
+										auto result = c.DA_bimap_[kbirth].insert({bnz, probs.i[sample]});
+										assert(result.second);
+										if (result.second && kbirth == k)
+											markSlot(probs.i[sample] - lmId0, k, bnz, stampBase + k + 1);
+										if (result.second)
+											measAssoc.set(kbirth, bnz, true);
+										lm.numDetections_++;
+										lm.is_detected.insert(kbirth);
 									}
-									auto result = c.DA_bimap_[kbirth].insert({c.landmarks_[probs.i[sample] - c.landmarks_[0].id].birthMatch, probs.i[sample] });
-									assert(result.second);
-									if (result.second && kbirth == k)
-										lmAssocStamp[slot(probs.i[sample] - lmId0, k, lm.birthMatch)] = stampBase + k + 1;
-									if (result.second)
-										measAssoc.set(kbirth, c.landmarks_[probs.i[sample] - c.landmarks_[0].id].birthMatch, true);
-									lm.numDetections_++;
-									lm.is_detected.insert(kbirth);
+									else
+									{
+										assert(bit->second == lm.id);
+									}
+								};
+								insertBirth(lm.birthMeasL);
+								insertBirth(lm.birthMeasR);
+							}
+							else
+							{
+								auto birth_it = c.DA_bimap_[kbirth].left.find(lm.birthMeas);
+								if (birth_it == c.DA_bimap_[kbirth].left.end()){
+									auto birth_it2 = c.DA_bimap_[kbirth].right.find(probs.i[sample]);
+									// multiOctave/mono: lm may hold another slot in the birth frame; its birth slot is free (birthSlotTaken)
+									if (numSlots > 1 || birth_it2 == c.DA_bimap_[kbirth].right.end()){
+										if(!multiOctave() && !useMono() && lm.numDetections_== lm.numFoV_){
+											std::cout << termcolor::red << " sampling: adding imposssible det_:\n" << termcolor::reset;
+											printDA(c);
+											assert(0);
+										}
+										auto result = c.DA_bimap_[kbirth].insert({lm.birthMeas, probs.i[sample] });
+										assert(result.second);
+										if (result.second && kbirth == k)
+											markSlot(probs.i[sample] - lmId0, k, lm.birthMeas, stampBase + k + 1);
+										if (result.second)
+											measAssoc.set(kbirth, lm.birthMeas, true);
+										lm.numDetections_++;
+										lm.is_detected.insert(kbirth);
+									}else{
+										assert(birth_it2->second  == lm.birthMeas);
+									}
 								}else{
-									assert(birth_it2->second  == lm.birthMatch);
+									assert(birth_it->second == lm.id);
 								}
-							}else{
-								assert(birth_it->second == lm.id);
 							}
 						}
 					}
 					else
 					{ // if a change has to be made and new DA is false alarm, we need to remove the association
 						c.DA_bimap_[k].left.erase(it);
-						lmAssocStamp[slot(selectedDA - lmId0, k, nz)] = 0;
+						markSlot(selectedDA - lmId0, k, nz, 0);
 						measAssoc.set(k, nz, false);
 						c.landmarks_[selectedDA - c.landmarks_[0].id].numDetections_--;
 						c.landmarks_[selectedDA - c.landmarks_[0].id].eraseDetection(k);
@@ -5804,16 +6533,25 @@ void print_map(const MapType & m)
 						int k = *kIt;
 						int nz = r.first->second;
 						auto &pose = c.poses_[k];
-						int nl = pose.matches_left_to_right[nz].queryIdx;
+						MeasType mt = measType(pose, nz);
 						sig.push_back({k, nz});
 						if (!config.scaleDescriptors_)
 						{
-							int d = ORBDescriptor::distance(map_point.descriptor, pose.descriptors_left[nl]) + ORBDescriptor::distance(map_point.descriptor, pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]);
+							int d = 0;
+							if (mt == MeasType::STEREO)
+							{
+								int nl = pose.matches_left_to_right[nz].queryIdx;
+								d = ORBDescriptor::distance(map_point.descriptor, pose.descriptors_left[nl]) + ORBDescriptor::distance(map_point.descriptor, pose.descriptors_right[pose.matches_left_to_right[nz].trainIdx]);
+							}
+							else if (mt == MeasType::MONO_LEFT)
+								d = 2 * ORBDescriptor::distance(map_point.descriptor, pose.descriptors_left[pose.meas_kp_idx[nz]]);
+							else
+								d = 2 * ORBDescriptor::distance(map_point.descriptor, pose.descriptors_right[pose.meas_kp_idx[nz]]);
 							max_dist_bef = std::max(max_dist_bef, d);
 						}
 						Eigen::Vector3d lmpos = map_point.position;
 						Eigen::Vector3d poset = pose.pose.translation();
-						int level = pose.keypoints_left[nl].octave;
+						int level = measOctave(pose, nz);
 						double depth = (lmpos - poset).norm();
 						max_depth = std::max(max_depth, depth);
 						if (min_depth > depth)
@@ -5841,18 +6579,45 @@ void print_map(const MapType & m)
 				if (!same)
 				{
 					BitCounts256 cnt;
+					int totalDescs = 0;
 					for (auto [k, nz] : sig)
 					{
-						auto &m = c.poses_[k].matches_left_to_right[nz];
-						cnt.add(c.poses_[k].descriptors_left[m.queryIdx]);
-						cnt.add(c.poses_[k].descriptors_right[m.trainIdx]);
+						auto &pose = c.poses_[k];
+						MeasType mt = measType(pose, nz);
+						if (mt == MeasType::STEREO)
+						{
+							auto &m = pose.matches_left_to_right[nz];
+							cnt.add(pose.descriptors_left[m.queryIdx]);
+							cnt.add(pose.descriptors_right[m.trainIdx]);
+							totalDescs += 2;
+						}
+						else if (mt == MeasType::MONO_LEFT)
+						{
+							cnt.add(pose.descriptors_left[pose.meas_kp_idx[nz]]);
+							totalDescs += 1;
+						}
+						else
+						{
+							cnt.add(pose.descriptors_right[pose.meas_kp_idx[nz]]);
+							totalDescs += 1;
+						}
 					}
-					mc.desc = cnt.greaterThan(map_point.numDetections_);
+					mc.desc = cnt.greaterThan(totalDescs / 2);
 					mc.maxDist = 0;
 					for (auto [k, nz] : sig)
 					{
-						auto &m = c.poses_[k].matches_left_to_right[nz];
-						int d = ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_right[m.trainIdx]) + ORBDescriptor::distance(mc.desc, c.poses_[k].descriptors_left[m.queryIdx]);
+						auto &pose = c.poses_[k];
+						MeasType mt = measType(pose, nz);
+						int d = 0;
+						if (mt == MeasType::STEREO)
+						{
+							auto &m = pose.matches_left_to_right[nz];
+							d = ORBDescriptor::distance(mc.desc, pose.descriptors_right[m.trainIdx]) + ORBDescriptor::distance(mc.desc, pose.descriptors_left[m.queryIdx]);
+						}
+						else if (mt == MeasType::MONO_LEFT)
+							d = 2 * ORBDescriptor::distance(mc.desc, pose.descriptors_left[pose.meas_kp_idx[nz]]);
+						else
+							d = 2 * ORBDescriptor::distance(mc.desc, pose.descriptors_right[pose.meas_kp_idx[nz]]);
 						mc.maxDist = std::max(mc.maxDist, d);
 					}
 					mc.sig = sig;
@@ -5936,15 +6701,17 @@ void print_map(const MapType & m)
 		if (!config.fovCacheVerify_)
 			return;
 		std::vector<std::vector<int>> fov(maxpose_), scales(maxpose_);
+		std::vector<std::vector<uint8_t>> fvis(maxpose_);
 		for (int k = 0; k < maxpose_; k++)
-			fov[k] = c.poses_[k].fov_, scales[k] = c.poses_[k].predicted_scales;
+			fov[k] = c.poses_[k].fov_, scales[k] = c.poses_[k].predicted_scales, fvis[k] = c.poses_[k].fov_vis;
 		std::vector<int> numFoV(c.landmarks_.size());
+		std::vector<double> sumMiss(c.landmarks_.size());
 		for (int lm = 0; lm < c.landmarks_.size(); lm++)
-			numFoV[lm] = c.landmarks_[lm].numFoV_;
+			numFoV[lm] = c.landmarks_[lm].numFoV_, sumMiss[lm] = c.landmarks_[lm].sumLogMiss_;
 		updateFoVFull(c);
 		for (int k = 0; k < maxpose_; k++)
 		{
-			if (fov[k] != c.poses_[k].fov_ || scales[k] != c.poses_[k].predicted_scales)
+			if (fov[k] != c.poses_[k].fov_ || scales[k] != c.poses_[k].predicted_scales || fvis[k] != c.poses_[k].fov_vis)
 			{
 				std::cerr << "fovCache mismatch at pose " << k << ": " << fov[k].size() << " vs " << c.poses_[k].fov_.size() << " landmarks\n";
 				std::abort();
@@ -5952,9 +6719,9 @@ void print_map(const MapType & m)
 		}
 		for (int lm = 0; lm < c.landmarks_.size(); lm++)
 		{
-			if (numFoV[lm] != c.landmarks_[lm].numFoV_)
+			if (numFoV[lm] != c.landmarks_[lm].numFoV_ || std::abs(sumMiss[lm] - c.landmarks_[lm].sumLogMiss_) > 1e-9)
 			{
-				std::cerr << "fovCache numFoV mismatch at landmark " << lm << "\n";
+				std::cerr << "fovCache numFoV/sumLogMiss mismatch at landmark " << lm << "\n";
 				std::abort();
 			}
 		}
@@ -5978,13 +6745,15 @@ void print_map(const MapType & m)
 		int stampBase;
 		std::vector<int> &lmAssocStamp = landmarkMarks(c.landmarks_.size(), maxpose_, stampBase);
 		const int lmId0 = c.landmarks_.empty() ? 0 : c.landmarks_[0].id;
-		FrustumPrefilter prefilter(c, candidates);
+		const bool mono = useMono();
+		FrustumPrefilter prefilter(c, candidates, mono);
 
 		for (int k = 0; k < maxpose_; k++)
 		{
 
 			c.poses_[k].fov_.clear();
 			c.poses_[k].predicted_scales.clear();
+			c.poses_[k].fov_vis.clear();
 			c.poses_[k].fov_pd.clear();
 
 
@@ -5998,23 +6767,38 @@ void print_map(const MapType & m)
 				{
 					int lm = candidates[ci];
 					bool associated = lmAssocStamp[lm] == stampBase + k + 1;
-					bool isInFov = false;
+					double predScale = 0;
+					if (mono)
 					{
-						double predScale=0;
-						if (associated || (prefilter.mayBeVisible(ci) && c.poses_[k].isInFrustum(&c.landmarks_[lm],
-													config.viewingCosLimit_, c.camera, &predScale)))
+						uint8_t vis = 0;
+						if (associated)
 						{
-
+							vis = c.poses_[k].isInFrustumVis(&c.landmarks_[lm], config.viewingCosLimit_, c.camera, &predScale);
+							for (auto r = c.DA_bimap_[k].right.equal_range(c.landmarks_[lm].id); r.first != r.second; ++r.first)
+								vis |= channelVisBit(measChannel(c.poses_[k], r.first->second));
+						}
+						else if (prefilter.mayBeVisible(ci))
+						{
+							vis = c.poses_[k].isInFrustumVis(&c.landmarks_[lm], config.viewingCosLimit_, c.camera, &predScale);
+						}
+						if (vis)
+						{
 							c.poses_[k].fov_.push_back(c.landmarks_[lm].id);
-							c.poses_[k].predicted_scales.push_back(associated ? associatedScale(c, k, lm) : predScale);
+							c.poses_[k].predicted_scales.push_back(associated ? associatedScale(c, k, lm) : (int)predScale);
+							c.poses_[k].fov_vis.push_back(vis);
 							c.landmarks_[lm].numFoV_++;
 							addToFoV(c.poses_[k], c.landmarks_[lm]);
-							isInFov = true;
 						}
 					}
-					// if (associated){
-					// 	assert(isInFov);
-					// }
+					else if (associated || (prefilter.mayBeVisible(ci) && c.poses_[k].isInFrustum(&c.landmarks_[lm],
+												config.viewingCosLimit_, c.camera, &predScale)))
+					{
+
+						c.poses_[k].fov_.push_back(c.landmarks_[lm].id);
+						c.poses_[k].predicted_scales.push_back(associated ? associatedScale(c, k, lm) : predScale);
+						c.landmarks_[lm].numFoV_++;
+						addToFoV(c.poses_[k], c.landmarks_[lm]);
+					}
 				}
 			}
 		}
@@ -6035,6 +6819,7 @@ void print_map(const MapType & m)
 		const float cosLimit = config.viewingCosLimit_;
 		const int nlm = c.landmarks_.size();
 		const int lmId0 = c.landmarks_.empty() ? 0 : c.landmarks_[0].id;
+		const bool mono = useMono();
 		std::vector<int> candidates = fovCandidates(c, minpose_, maxpose_);
 		fc.lms.resize(nlm);
 		fc.candMark.resize(nlm, 0);
@@ -6074,18 +6859,21 @@ void print_map(const MapType & m)
 		fc.tracked = candidates;
 		fc.lmsRefreshed += refreshed.size();
 
-		FovClassifier classify(c, tol, cosLimit);
+		FovClassifier classify(c, tol, cosLimit, mono);
 		auto test = [&](int k, const FovCache::Row &row, int lm, std::vector<FovCache::Entry> &out)
 		{
 			auto cls = classify(row.R0, row.t0, c.poses_[k], fc.lms[lm]);
 			if (cls == FovClassifier::OUT)
 				return;
 			double predScale = 0;
-			bool vis = c.poses_[k].isInFrustum(&c.landmarks_[lm], cosLimit, c.camera, &predScale);
-			bool miss = cls == FovClassifier::IN && !vis;
+			uint8_t vis = mono
+				? c.poses_[k].isInFrustumVis(&c.landmarks_[lm], cosLimit, c.camera, &predScale)
+				: (c.poses_[k].isInFrustum(&c.landmarks_[lm], cosLimit, c.camera, &predScale) ? 3u : 0u);
+			bool visible = vis != 0;
+			bool miss = cls == FovClassifier::IN && !visible;
 			fc.pairTests++;
 			fc.boundMisses += miss;
-			out.push_back({lm, (int)predScale, vis, cls == FovClassifier::FRAGILE || miss});
+			out.push_back({lm, (int)predScale, visible, cls == FovClassifier::FRAGILE || miss, vis});
 		};
 
 		for (int k = maxpose_; k <= fc.maxValidRow && k < (int)fc.rows.size(); k++)
@@ -6101,6 +6889,7 @@ void print_map(const MapType & m)
 			auto &pose = c.poses_[k];
 			pose.fov_.clear();
 			pose.predicted_scales.clear();
+			pose.fov_vis.clear();
 			pose.fov_pd.clear();
 			auto &row = fc.rows[k];
 			if (!(pose.Z_.size() > 0 && pose.isKeypose))
@@ -6146,7 +6935,11 @@ void print_map(const MapType & m)
 					if (e.fragile)
 					{
 						double predScale = 0;
-						merged.back().visible = pose.isInFrustum(&c.landmarks_[e.lm], cosLimit, c.camera, &predScale);
+						uint8_t vis = mono
+							? pose.isInFrustumVis(&c.landmarks_[e.lm], cosLimit, c.camera, &predScale)
+							: (pose.isInFrustum(&c.landmarks_[e.lm], cosLimit, c.camera, &predScale) ? 3u : 0u);
+						merged.back().vis = vis;
+						merged.back().visible = vis != 0;
 						merged.back().scale = predScale;
 						fc.fragileTests++;
 					}
@@ -6167,10 +6960,21 @@ void print_map(const MapType & m)
 			}
 			std::sort(assoc.begin(), assoc.end());
 			assoc.erase(std::unique(assoc.begin(), assoc.end()), assoc.end());
-			auto emit = [&](int lm, int scale)
+			auto assocVis = [&](int lm) -> uint8_t
+			{
+				if (!mono)
+					return 3;
+				uint8_t vis = pose.isInFrustumVis(&c.landmarks_[lm], cosLimit, c.camera, nullptr);
+				for (auto r = c.DA_bimap_[k].right.equal_range(c.landmarks_[lm].id); r.first != r.second; ++r.first)
+					vis |= channelVisBit(measChannel(pose, r.first->second));
+				return vis;
+			};
+			auto emit = [&](int lm, int scale, uint8_t vis)
 			{
 				pose.fov_.push_back(c.landmarks_[lm].id);
 				pose.predicted_scales.push_back(scale);
+				if (mono)
+					pose.fov_vis.push_back(vis);
 				c.landmarks_[lm].numFoV_++;
 				addToFoV(pose, c.landmarks_[lm]);
 			};
@@ -6179,19 +6983,19 @@ void print_map(const MapType & m)
 			{
 				while (j < assoc.size() && assoc[j] < e.lm)
 				{
-					emit(assoc[j], associatedScale(c, k, assoc[j]));
+					emit(assoc[j], associatedScale(c, k, assoc[j]), assocVis(assoc[j]));
 					j++;
 				}
 				if (j < assoc.size() && assoc[j] == e.lm)
 				{
-					emit(assoc[j], associatedScale(c, k, assoc[j]));
+					emit(assoc[j], associatedScale(c, k, assoc[j]), assocVis(assoc[j]));
 					j++;
 				}
 				else if (e.visible && fc.candMark[e.lm] == s)
-					emit(e.lm, e.scale);
+					emit(e.lm, e.scale, e.vis);
 			}
 			for (; j < assoc.size(); j++)
-				emit(assoc[j], associatedScale(c, k, assoc[j]));
+				emit(assoc[j], associatedScale(c, k, assoc[j]), assocVis(assoc[j]));
 		}
 		fc.maxValidRow = maxValid;
 
@@ -6209,8 +7013,12 @@ void print_map(const MapType & m)
 												int minpose, int maxpose)
 	{
 		const double stereoGate = 50;
+		const double monoGate = config.monoGate_;
 		const double logPDOdds = std::log(config.PD_) - std::log(1 - config.PD_);
-		const double logGaussNorm = -0.5 * 3 * std::log(2 * M_PI); // 3 is dimension of measurement
+		const double logMonoPDOdds = useMono() ? (std::log(config.monoPD_) - std::log(1 - config.monoPD_)) : 0.0;
+		const double logGaussNorm = -0.5 * (3 * std::log(2 * M_PI) - std::log(config.stereoInfo_.determinant()));
+		const double logMonoGaussNorm = -0.5 * (2 * std::log(2 * M_PI) - std::log(config.monoInfo_.determinant()));
+		const bool mono = useMono();
 		// dumpDACandidates: every N iterations write each candidate of component 0 as iteration,k,nz,lm,numDet,errPx,scaleDiff,descDist,logp
 		const bool dumpCandidates = config.dumpDACandidates_ > 0 && iteration_ % config.dumpDACandidates_ == 0 && &c == &components_[0];
 		std::ofstream candidateDump;
@@ -6227,6 +7035,43 @@ void print_map(const MapType & m)
 			std::vector<AssociationProbabilities>().swap(c.DAProbs_[k]);
 		}
 
+		struct PixelGrid
+		{
+			double cellSize = 25.0;
+			double umin = std::numeric_limits<double>::infinity(), vmin = umin;
+			double umax = -umin, vmax = -umin;
+			int ncols = 0, nrows = 0;
+			std::vector<std::vector<int>> cells;
+
+			void initBounds(double cs)
+			{
+				cellSize = cs;
+				umin = vmin = std::numeric_limits<double>::infinity();
+				umax = vmax = -umin;
+			}
+			void extend(double u, double v)
+			{
+				if (!std::isfinite(u) || !std::isfinite(v))
+					return;
+				umin = std::min(umin, u);
+				umax = std::max(umax, u);
+				vmin = std::min(vmin, v);
+				vmax = std::max(vmax, v);
+			}
+			void allocate()
+			{
+				ncols = umax >= umin ? int((umax - umin) / cellSize) + 1 : 0;
+				nrows = vmax >= vmin ? int((vmax - vmin) / cellSize) + 1 : 0;
+				cells.assign(ncols * nrows, {});
+			}
+			void add(double u, double v, int nz)
+			{
+				if (!std::isfinite(u) || !std::isfinite(v) || ncols == 0 || nrows == 0)
+					return;
+				cells[int((v - vmin) / cellSize) * ncols + int((u - umin) / cellSize)].push_back(nz);
+			}
+		};
+
 		for (int k = minpose; k < maxpose; k++)
 		{
 			// pre-window non-keyposes carry no associations (daExtraKeyposes)
@@ -6237,162 +7082,209 @@ void print_map(const MapType & m)
 				continue;
 			}
 
+			auto &pose = c.poses_[k];
 			for (auto &probs : c.reverseDAProbs_[k])
 			{
 				probs.i.clear();
 				probs.l.clear();
 			}
-			c.reverseDAProbs_[k].resize(c.poses_[k].fov_.size());
-			c.DAProbs_[k].resize(c.poses_[k].Z_.size());
+			c.reverseDAProbs_[k].resize(pose.fov_.size());
+			c.DAProbs_[k].resize(pose.Z_.size());
 
 			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
 			{
 				c.DAProbs_[k][nz].i.clear();
 				c.DAProbs_[k][nz].l.clear();
 				c.DAProbs_[k][nz].i.push_back(-5);
-				c.DAProbs_[k][nz].l.push_back(config.logKappa_);
+				c.DAProbs_[k][nz].l.push_back(measLogKappa(pose, nz));
 			}
 
-			// Bucket measurements by (uL, v). A pair passing the stereo gate has |duL| <= gate and
-			// |dv| <= gate, so only the cells around the prediction can contain it.
-			const double cellSize = stereoGate / 2;
-			double umin = std::numeric_limits<double>::infinity(), vmin = umin;
-			double umax = -umin, vmax = -umin;
-			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
-			{
-				auto &z = c.poses_[k].stereo_points[nz];
-				if (!std::isfinite(z.uL()) || !std::isfinite(z.v()))
-					continue;
-				umin = std::min(umin, z.uL());
-				umax = std::max(umax, z.uL());
-				vmin = std::min(vmin, z.v());
-				vmax = std::max(vmax, z.v());
-			}
-			int ncols = umax >= umin ? int((umax - umin) / cellSize) + 1 : 0;
-			int nrows = vmax >= vmin ? int((vmax - vmin) / cellSize) + 1 : 0;
-			std::vector<std::vector<int>> cells(ncols * nrows);
+			// Bucket measurements by (uL, v) for STEREO/MONO_LEFT and by (uR, v) for MONO_RIGHT.
+			const double maxGate = mono ? std::max(stereoGate, monoGate) : stereoGate;
+			PixelGrid gridL, gridR;
+			gridL.initBounds(maxGate / 2.0);
+			gridR.initBounds(monoGate / 2.0);
 			std::vector<int> octave(c.DAProbs_[k].size());
 			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
 			{
-				octave[nz] = c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[nz].queryIdx].octave;
-				auto &z = c.poses_[k].stereo_points[nz];
-				if (!std::isfinite(z.uL()) || !std::isfinite(z.v()))
-					continue;
-				cells[int((z.v() - vmin) / cellSize) * ncols + int((z.uL() - umin) / cellSize)].push_back(nz);
+				octave[nz] = measOctave(pose, nz);
+				MeasType mt = measType(pose, nz);
+				if (mt == MeasType::STEREO)
+					gridL.extend(pose.stereo_points[nz].uL(), pose.stereo_points[nz].v());
+				else if (mt == MeasType::MONO_LEFT)
+					gridL.extend(pose.mono_points[nz].x(), pose.mono_points[nz].y());
+				else
+					gridR.extend(pose.mono_points[nz].x(), pose.mono_points[nz].y());
+			}
+			gridL.allocate();
+			if (mono)
+				gridR.allocate();
+			for (int nz = 0; nz < c.DAProbs_[k].size(); nz++)
+			{
+				MeasType mt = measType(pose, nz);
+				if (mt == MeasType::STEREO)
+					gridL.add(pose.stereo_points[nz].uL(), pose.stereo_points[nz].v(), nz);
+				else if (mt == MeasType::MONO_LEFT)
+					gridL.add(pose.mono_points[nz].x(), pose.mono_points[nz].y(), nz);
+				else
+					gridR.add(pose.mono_points[nz].x(), pose.mono_points[nz].y(), nz);
 			}
 
-				for(int lmFovIdx =0; lmFovIdx <c.poses_[k].fov_.size();lmFovIdx++){
-					int lmidx = c.poses_[k].fov_[lmFovIdx];
-					auto &lm = c.landmarks_[lmidx - c.landmarks_[0].id];
+			for (int lmFovIdx = 0; lmFovIdx < pose.fov_.size(); lmFovIdx++)
+			{
+				int lmidx = pose.fov_[lmFovIdx];
+				auto &lm = c.landmarks_[lmidx - c.landmarks_[0].id];
 
-					auto point_in_camera_frame = c.poses_[k].pose.transformTo(lm.position);
-					if (point_in_camera_frame[2]<0 ){
+				auto point_in_camera_frame = pose.pose.transformTo(lm.position);
+				if (point_in_camera_frame[2] < 0)
+					continue;
 
-						continue;
+				gtsam::StereoPoint2 predictedZ = c.camera.project(point_in_camera_frame);
+				if (!std::isfinite(predictedZ.uL()) || !std::isfinite(predictedZ.v()))
+					continue;
+
+				const int predictedScale = pose.predicted_scales[lmFovIdx];
+				const uint8_t vis = mono ? pose.fov_vis[lmFovIdx] : 3;
+				const bool inLeft = (vis & 1) != 0;
+				const bool inRight = (vis & 2) != 0;
+				const bool inStereo = inLeft && inRight;
+
+				auto scoreMeas = [&](int nz)
+				{
+					MeasType mt = measType(pose, nz);
+					double error_scalar = 0;
+					double gate = stereoGate;
+					if (mt == MeasType::STEREO)
+					{
+						if (!inStereo)
+							return;
+						auto &z = pose.stereo_points[nz];
+						if (std::abs(z.uL() - predictedZ.uL()) > stereoGate || std::abs(z.v() - predictedZ.v()) > stereoGate)
+							return;
+						error_scalar = (z - predictedZ).vector().norm();
+					}
+					else
+					{
+						gate = monoGate;
+						double pu = (mt == MeasType::MONO_LEFT) ? predictedZ.uL() : predictedZ.uR();
+						double pv = predictedZ.v();
+						auto &z = pose.mono_points[nz];
+						if (std::abs(z.x() - pu) > monoGate || std::abs(z.y() - pv) > monoGate)
+							return;
+						error_scalar = std::hypot(z.x() - pu, z.y() - pv);
+					}
+					if (error_scalar > gate)
+						return;
+
+					double p = 0.0;
+					int scalediff = abs(predictedScale - octave[nz]);
+					double sw = measScaleLogWeight(pose, nz);
+					if (multiOctave())
+					{
+						if (scalediff > 3)
+							return;
+						p += sw;
+					}
+					else
+					{
+						if (scalediff > 2)
+							return;
+						p += sw * (1 - scalediff);
 					}
 
-					gtsam::StereoPoint2 predictedZ = c.camera.project(point_in_camera_frame);
-					if (!std::isfinite(predictedZ.uL()) || !std::isfinite(predictedZ.v()))
-						continue;
+					double desclikelihood = descLogLik(pose, nz, lm, scalediff, true);
+					if (!std::isfinite(desclikelihood))
+						return;
+					p += desclikelihood;
 
-					int c0 = std::clamp(std::floor((predictedZ.uL() - stereoGate - umin) / cellSize), 0.0, double(ncols));
-					int c1 = std::clamp(std::floor((predictedZ.uL() + stereoGate - umin) / cellSize), -1.0, ncols - 1.0);
-					int r0 = std::clamp(std::floor((predictedZ.v() - stereoGate - vmin) / cellSize), 0.0, double(nrows));
-					int r1 = std::clamp(std::floor((predictedZ.v() + stereoGate - vmin) / cellSize), -1.0, nrows - 1.0);
-					int predictedScale = c.poses_[k].predicted_scales[lmFovIdx];
-					for (int r = r0; r <= r1; r++)
-					for (int col = c0; col <= c1; col++)
-					for (int nz : cells[r * ncols + col])
+					if (mt == MeasType::STEREO)
 					{
-						auto &z = c.poses_[k].stereo_points[nz];
-						if (std::abs(z.uL() - predictedZ.uL()) > stereoGate || std::abs(z.v() - predictedZ.v()) > stereoGate)
-							continue;
-
-						double p=0.0;
-
-						int scalediff = abs(predictedScale-octave[nz]);
-						if (multiOctave())
-						{
-							if (scalediff > 3)
-								continue;
-							p += config.scaleLogWeight_;
-						}
-						else
-						{
-							if(scalediff >2){
-								continue;
-							}
-							p += config.scaleLogWeight_ * (1 - scalediff);
-						}
-
-						double error_scalar = (c.poses_[k].stereo_points[nz]-predictedZ).vector().norm();
-
-						if (error_scalar > stereoGate){
-							continue;
-						}
-
-						//int dist = ORBDescriptor::distance(lm.descriptor, c.poses_[k].descriptors_left[c.poses_[k].matches_left_to_right[nz].queryIdx]);
-						double desclikelihood = descLogLik(c.poses_[k], nz, lm, scalediff, true);
-						if (!std::isfinite(desclikelihood) ){
-							continue;
-						}
-						p += desclikelihood;
-
 						if (visHMM())
-							p += visSlotLogOdds(c.poses_[k], lmFovIdx, octave[nz]);
+							p += visSlotLogOdds(pose, lmFovIdx, octave[nz]);
 						else if (multiOctave())
 						{
-							p += logOddsSlotPD(c.poses_[k].fov_pd[lmFovIdx], octave[nz] - predictedScale);
+							p += logOddsSlotPD(pose.fov_pd[lmFovIdx], octave[nz] - predictedScale);
+							if (isMonoAdditional())
+								p -= 2.0 * logMissMonoSlotPD(fovMonoPD(pose, lmFovIdx), octave[nz] - predictedScale);
 						}
 						else if (config.pdAngleTau_ > 0)
 						{
-							double pd = c.poses_[k].fov_pd[lmFovIdx];
+							double pd = pose.fov_pd[lmFovIdx];
+							p += std::log(pd / (1 - pd));
+							if (isMonoAdditional())
+								p -= 2.0 * std::log(1 - fovMonoPD(pose, lmFovIdx));
+						}
+						else
+						{
+							p += logPDOdds;
+							if (isMonoAdditional())
+								p -= 2.0 * std::log(1 - config.monoPD_);
+						}
+
+						p += -0.5 * (error_scalar * error_scalar * config.stereoInfo_(0, 0) * stereoInfoScale(octave[nz]));
+						p += logGaussNorm + 0.5 * stereoOctaveLogDet(octave[nz]);
+					}
+					else
+					{
+						if (multiOctave())
+							p += logOddsMonoSlotPD(fovMonoPD(pose, lmFovIdx), octave[nz] - predictedScale);
+						else if (config.pdAngleTau_ > 0)
+						{
+							double pd = fovMonoPD(pose, lmFovIdx);
 							p += std::log(pd / (1 - pd));
 						}
 						else
-							p += logPDOdds;
-						
-						{ 
-							 p += -0.5 * (error_scalar*error_scalar* config.stereoInfo_(0,0) * stereoInfoScale(octave[nz])); //chi2, this assumes information is a*Identity(3,3)
-							assert(!isnan(p));
-							p += logGaussNorm + 0.5 * stereoOctaveLogDet(octave[nz]);
-							assert(!isnan(p));
+							p += logMonoPDOdds;
 
+						p += -0.5 * (error_scalar * error_scalar * config.monoInfo_(0, 0) * stereoInfoScale(octave[nz]));
+						p += logMonoGaussNorm + 0.5 * monoOctaveLogDet(octave[nz]);
+					}
 
-
-
-
-						}
-					
 					assert(!isnan(p));
 					if (dumpCandidates)
 						candidateDump << iteration_ << "," << k << "," << nz << "," << lmidx << "," << lm.numDetections_ << ","
 									  << error_scalar << "," << scalediff << "," << desclikelihood / ORBDescriptor::logWeightPerBit << "," << p << "\n";
-					if (p  > config.logKappa_ - 1000){
+					if (p > measLogKappa(pose, nz) - 1000)
+					{
 						c.DAProbs_[k][nz].l.push_back(p);
 						c.DAProbs_[k][nz].i.push_back(lmidx);
 						c.reverseDAProbs_[k][lmFovIdx].i.push_back(nz);
 						c.reverseDAProbs_[k][lmFovIdx].l.push_back(p);
-
-						// avg_desc_likelihood += desclikelihood;
 					}
+				};
+
+				if (inLeft && gridL.ncols > 0 && gridL.nrows > 0)
+				{
+					int c0 = std::clamp(std::floor((predictedZ.uL() - maxGate - gridL.umin) / gridL.cellSize), 0.0, double(gridL.ncols));
+					int c1 = std::clamp(std::floor((predictedZ.uL() + maxGate - gridL.umin) / gridL.cellSize), -1.0, gridL.ncols - 1.0);
+					int r0 = std::clamp(std::floor((predictedZ.v() - maxGate - gridL.vmin) / gridL.cellSize), 0.0, double(gridL.nrows));
+					int r1 = std::clamp(std::floor((predictedZ.v() + maxGate - gridL.vmin) / gridL.cellSize), -1.0, gridL.nrows - 1.0);
+					for (int r = r0; r <= r1; r++)
+						for (int col = c0; col <= c1; col++)
+							for (int nz : gridL.cells[r * gridL.ncols + col])
+								scoreMeas(nz);
 				}
 
-					// cells are visited out of nz order; restore ascending nz in the reverse list
-					auto &rev = c.reverseDAProbs_[k][lmFovIdx];
-					for (int x = 1; x < rev.i.size(); x++)
-						for (int y = x; y > 0 && rev.i[y - 1] > rev.i[y]; y--)
-						{
-							std::swap(rev.i[y - 1], rev.i[y]);
-							std::swap(rev.l[y - 1], rev.l[y]);
-						}
+				if (mono && inRight && gridR.ncols > 0 && gridR.nrows > 0 && std::isfinite(predictedZ.uR()))
+				{
+					int c0 = std::clamp(std::floor((predictedZ.uR() - monoGate - gridR.umin) / gridR.cellSize), 0.0, double(gridR.ncols));
+					int c1 = std::clamp(std::floor((predictedZ.uR() + monoGate - gridR.umin) / gridR.cellSize), -1.0, gridR.ncols - 1.0);
+					int r0 = std::clamp(std::floor((predictedZ.v() - monoGate - gridR.vmin) / gridR.cellSize), 0.0, double(gridR.nrows));
+					int r1 = std::clamp(std::floor((predictedZ.v() + monoGate - gridR.vmin) / gridR.cellSize), -1.0, gridR.nrows - 1.0);
+					for (int r = r0; r <= r1; r++)
+						for (int col = c0; col <= c1; col++)
+							for (int nz : gridR.cells[r * gridR.ncols + col])
+								scoreMeas(nz);
+				}
 
-
-
-
-
-
-
+				// cells are visited out of nz order; restore ascending nz in the reverse list
+				auto &rev = c.reverseDAProbs_[k][lmFovIdx];
+				for (int x = 1; x < rev.i.size(); x++)
+					for (int y = x; y > 0 && rev.i[y - 1] > rev.i[y]; y--)
+					{
+						std::swap(rev.i[y - 1], rev.i[y]);
+						std::swap(rev.l[y - 1], rev.l[y]);
+					}
 			}
 		}
 	}
@@ -6408,8 +7300,6 @@ void print_map(const MapType & m)
 
 
 		pose.stereo_points[numMatch] = stereo_point;
-
-		pose.initial_lm_id[numMatch] = -1;
 	}
 
 	bool VectorGLMBSLAM6D::initMapPoint(OrbslamPose &pose, int numMatch, OrbslamMapPoint &lm, int newId)
@@ -6420,6 +7310,7 @@ void print_map(const MapType & m)
 		lm.id = newId;
 
 		lm.birthMatch = numMatch;
+		lm.birthMeas = numMatch;
 		lm.birthPose = &pose;
 
 		Eigen::Vector3d point_world_frame;
@@ -6442,7 +7333,6 @@ void print_map(const MapType & m)
 		lm.mfMinDistance = lm.mfMaxDistance / pose.mvScaleFactors[nLevels - 1] * 0.3;
 		if (config.maxDistanceFactor_ > 0)
 			lm.mfMaxDistance = pose.point_camera_frame[numMatch].norm() * pose.mvScaleFactors[level] * config.maxDistanceFactor_;
-		pose.initial_lm_id[numMatch] = newId;
 		//pose.Z_[numMatch]->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(lm.pPoint));
 
 		// with only 2 descriptors (left,right) we can pick either one to represent the point
@@ -6631,30 +7521,116 @@ void print_map(const MapType & m)
 
 			}
 
-			c.poses_[k].Z_.resize(c.poses_[k].matches_left_to_right.size());
+			const int nStereo = c.poses_[k].matches_left_to_right.size();
+			c.poses_[k].stereo_points.resize(nStereo);
+			c.poses_[k].point_camera_frame.resize(nStereo);
+			c.poses_[k].meas_type.clear();
+			c.poses_[k].meas_kp_idx.clear();
+			c.poses_[k].mono_points.clear();
 
-			c.poses_[k].stereo_points.resize(c.poses_[k].matches_left_to_right.size());
-			c.poses_[k].initial_lm_id.resize(c.poses_[k].matches_left_to_right.size());
-			c.poses_[k].point_camera_frame.resize(c.poses_[k].matches_left_to_right.size());
-			
-			for (int nz = 0; nz < c.poses_[k].matches_left_to_right.size(); nz++)
+			if (!useMono())
+			{
+				c.poses_[k].numStereoMeas_ = nStereo;
+				c.poses_[k].Z_.resize(nStereo);
+				c.poses_[k].initial_lm_id.assign(nStereo, -1);
+			}
+			else if (isMonoAdditional())
+			{
+				c.poses_[k].numStereoMeas_ = nStereo;
+				std::vector<char> matchedL(c.poses_[k].keypoints_left.size(), 0);
+				std::vector<char> matchedR(c.poses_[k].keypoints_right.size(), 0);
+				for (const auto &m : c.poses_[k].matches_left_to_right)
+				{
+					matchedL[m.queryIdx] = 1;
+					matchedR[m.trainIdx] = 1;
+				}
+				c.poses_[k].meas_type.assign(nStereo, MeasType::STEREO);
+				c.poses_[k].meas_kp_idx.resize(nStereo);
+				c.poses_[k].mono_points.resize(nStereo, gtsam::Point2(0, 0));
+				for (int m = 0; m < nStereo; m++)
+					c.poses_[k].meas_kp_idx[m] = m;
+				for (int iL = 0; iL < (int)c.poses_[k].keypoints_left.size(); iL++)
+				{
+					if (matchedL[iL])
+						continue;
+					c.poses_[k].meas_type.push_back(MeasType::MONO_LEFT);
+					c.poses_[k].meas_kp_idx.push_back(iL);
+					const auto &kp = c.poses_[k].keypoints_left[iL];
+					c.poses_[k].mono_points.emplace_back(kp.pt.x, kp.pt.y);
+				}
+				for (int iR = 0; iR < (int)c.poses_[k].keypoints_right.size(); iR++)
+				{
+					if (matchedR[iR])
+						continue;
+					c.poses_[k].meas_type.push_back(MeasType::MONO_RIGHT);
+					c.poses_[k].meas_kp_idx.push_back(iR);
+					const auto &kp = c.poses_[k].keypoints_right[iR];
+					c.poses_[k].mono_points.emplace_back(kp.pt.x, kp.pt.y);
+				}
+				c.poses_[k].Z_.resize(c.poses_[k].meas_type.size());
+				c.poses_[k].initial_lm_id.assign(c.poses_[k].meas_type.size(), -1);
+			}
+			else // split: all left keypoints + all right keypoints as monocular measurements
+			{
+				c.poses_[k].numStereoMeas_ = 0;
+				const int nL = c.poses_[k].keypoints_left.size();
+				const int nR = c.poses_[k].keypoints_right.size();
+				c.poses_[k].meas_type.reserve(nL + nR);
+				c.poses_[k].meas_kp_idx.reserve(nL + nR);
+				c.poses_[k].mono_points.reserve(nL + nR);
+				for (int iL = 0; iL < nL; iL++)
+				{
+					c.poses_[k].meas_type.push_back(MeasType::MONO_LEFT);
+					c.poses_[k].meas_kp_idx.push_back(iL);
+					const auto &kp = c.poses_[k].keypoints_left[iL];
+					c.poses_[k].mono_points.emplace_back(kp.pt.x, kp.pt.y);
+				}
+				for (int iR = 0; iR < nR; iR++)
+				{
+					c.poses_[k].meas_type.push_back(MeasType::MONO_RIGHT);
+					c.poses_[k].meas_kp_idx.push_back(iR);
+					const auto &kp = c.poses_[k].keypoints_right[iR];
+					c.poses_[k].mono_points.emplace_back(kp.pt.x, kp.pt.y);
+				}
+				c.poses_[k].Z_.resize(nL + nR);
+				c.poses_[k].initial_lm_id.assign(nL + nR, -1);
+			}
+
+			const int nL = c.poses_[k].keypoints_left.size();
+			for (int m = 0; m < nStereo; m++)
 			{
 				OrbslamMapPoint lm;
-				initStereoEdge(c.poses_[k], nz);
-				cam_unproject(c.poses_[k].stereo_points[nz], c.poses_[k].point_camera_frame[nz]);
-		
-				if (k%config.keypose_skip==0){
-					if (initMapPoint(c.poses_[k], nz, lm, edgeid))
+				initStereoEdge(c.poses_[k], m);
+				if (isMonoSplit())
+				{
+					// unproject the raw monocular pair (kpL, kpR) so the birth position agrees with birthMeasL & birthMeasR and rejects diverging raw rays
+					const auto &kpL = c.poses_[k].keypoints_left[c.poses_[k].matches_left_to_right[m].queryIdx];
+					const auto &kpR = c.poses_[k].keypoints_right[c.poses_[k].matches_left_to_right[m].trainIdx];
+					c.poses_[k].stereo_points[m] = gtsam::StereoPoint2(kpL.pt.x, kpR.pt.x, 0.5 * (kpL.pt.y + kpR.pt.y));
+				}
+				cam_unproject(c.poses_[k].stereo_points[m], c.poses_[k].point_camera_frame[m]);
+
+				if (k % config.keypose_skip == 0)
+				{
+					if (initMapPoint(c.poses_[k], m, lm, edgeid))
 					{
+						if (isMonoSplit())
+						{
+							lm.birthMeas = -1;
+							lm.birthMeasL = c.poses_[k].matches_left_to_right[m].queryIdx;
+							lm.birthMeasR = nL + c.poses_[k].matches_left_to_right[m].trainIdx;
+							c.poses_[k].initial_lm_id[lm.birthMeasL] = edgeid;
+							if (c.poses_[k].initial_lm_id[lm.birthMeasR] < 0)
+								c.poses_[k].initial_lm_id[lm.birthMeasR] = edgeid;
+						}
+						else
+						{
+							lm.birthMeas = m;
+							c.poses_[k].initial_lm_id[m] = edgeid;
+						}
 						edgeid++;
-						//c.optimizer_->addVertex(lm.pPoint);
 						c.landmarks_.push_back(lm);
 						assert(c.landmarks_.back().birthPose == &c.poses_[k]);
-
-						// if (!c.optimizer_->addEdge(c.poses_[k].Z_[nz]))
-						// {
-						// 	std::cerr << "initial measurement edge insert fail \n";
-						// }
 					}
 				}
 			}

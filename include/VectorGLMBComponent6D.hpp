@@ -43,6 +43,7 @@
 #include <gtsam/base/CowPtr.h>
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Point3.h>
+#include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Cal3_S2Stereo.h>
 #include <gtsam/geometry/StereoCamera.h>
 #include <gtsam/nonlinear/Values.h>
@@ -50,6 +51,7 @@
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/slam/StereoFactor.h>
+#include <gtsam/slam/ProjectionFactor.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/nonlinear/ISAM2.h>
 
@@ -86,6 +88,7 @@ struct FovCache {
 		int lm;
 		int scale;
 		bool visible, fragile;
+		uint8_t vis = 0; /**< mono modes: bit 0 = left, bit 1 = right */
 	};
 	struct Row {
 		bool valid = false;
@@ -204,6 +207,7 @@ struct VectorGLMBComponent6D {
 	typedef gtsam::Point3 PointType;
 	typedef gtsam::Pose3 PoseType;
 	typedef gtsam::GenericStereoFactor<gtsam::Pose3,gtsam::Point3> StereoMeasurementEdge;
+	typedef gtsam::GenericProjectionFactor<gtsam::Pose3,gtsam::Point3,gtsam::Cal3_S2> MonoMeasurementEdge;
 	typedef gtsam::BetweenFactor<gtsam::Pose3> OdometryEdge;
 	// measurement nz -> landmark key; a landmark may hold several measurements of one frame (pdOctaveRatio, one per octave)
 	typedef boost::bimap<int, boost::bimaps::multiset_of<int>, boost::container::allocator<int>> FrameBimap;

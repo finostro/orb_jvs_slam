@@ -114,6 +114,12 @@ namespace rfs{
         if (cutoff && d * scale > 200) return -std::numeric_limits<double>::infinity();
         return d * logWeightPerBit * scale;
       }
+      /** single-descriptor likelihood for monocular measurements */
+      double likelihoodMono(const ORBDescriptor &single, double scale = 1.0, bool cutoff = true, double maxBits = 100.0){
+        double d = distance(*this, single);
+        if (cutoff && d * scale > maxBits) return -std::numeric_limits<double>::infinity();
+        return d * logWeightPerBit * scale;
+      }
       double falseAlarmLikelihood(){
 
         return pow(1/2.0/(1-1/2.10) , 256) * pow(1/1.1,32); //1.0;//

@@ -33,18 +33,23 @@
 
 #include <gtsam/geometry/Pose3.h>
 #include <gtsam/geometry/Point3.h>
+#include <gtsam/geometry/Cal3_S2.h>
 #include <gtsam/geometry/Cal3_S2Stereo.h>
 #include <gtsam/geometry/StereoCamera.h>
 #include <gtsam/slam/StereoFactor.h>
+#include <gtsam/slam/ProjectionFactor.h>
 
+#include <cstdint>
 #include <opencv2/core/core.hpp>
 #include <vector>
 #include <external/ORBextractor.h>
 #include <ORB.hpp>
 
-namespace rfs
+ namespace rfs
 {
  class OrbslamMapPoint;
+
+    enum class MeasType : uint8_t { STEREO = 0, MONO_LEFT = 1, MONO_RIGHT = 2 };
 
     class OrbslamPose
     {
@@ -53,6 +58,7 @@ namespace rfs
         typedef gtsam::Point3 PointType;
         typedef gtsam::Pose3 PoseType;
         typedef gtsam::GenericStereoFactor<gtsam::Pose3,gtsam::Point3> StereoMeasurementEdge;
+        typedef gtsam::GenericProjectionFactor<gtsam::Pose3,gtsam::Point3,gtsam::Cal3_S2> MonoMeasurementEdge;
 
         PoseType pose; //  this is the common interpretation. as in ros TF 
 
@@ -98,13 +104,18 @@ namespace rfs
 
         std::vector<int> fov_; /**< indices of landmarks in field of view at time k */
         std::vector<int> predicted_scales; /**< predicted scales */
+        std::vector<uint8_t> fov_vis; /**< mono modes: per fov_ entry, bit 0 = left cam frustum, bit 1 = right cam frustum */
         std::vector<double> fov_pd; /**< PD of each fov_ landmark, filled only when PD depends on the viewing angle */
         std::vector<double> fov_rho; /**< visHMM, window poses: P(visible) of each fov_ landmark given its track without this frame */
         std::vector<int> fov_abin; /**< visHMM, window poses: viewing-angle bin of each fov_ landmark */
 
-        std::vector<StereoMeasurementEdge::shared_ptr> Z_; /**< Measurement edges stored, in order to set data association and add to graph later */
+        std::vector<gtsam::NoiseModelFactor::shared_ptr> Z_; /**< Measurement edges stored, in order to set data association and add to graph later */
         
-        std::vector<gtsam::StereoPoint2> stereo_points;
+        std::vector<gtsam::StereoPoint2> stereo_points; /**< indexed by stereo match m in matches_left_to_right */
+        std::vector<MeasType> meas_type; /**< mono modes: type of measurement nz */
+        std::vector<int> meas_kp_idx; /**< mono modes: match index (STEREO) or keypoint index (MONO_LEFT / MONO_RIGHT) */
+        std::vector<gtsam::Point2> mono_points; /**< mono modes: 2D pixel location of MONO_LEFT / MONO_RIGHT measurement nz */
+        int numStereoMeas_ = 0; /**< number of leading STEREO measurements in Z_ */
         std::vector<int > initial_lm_id; /**< Landmark id of measueremen Spawned by this measurement */
 
         /**
@@ -116,6 +127,11 @@ namespace rfs
          * @return false point should not be measured
          */
         bool isInFrustum(OrbslamMapPoint *pMP, float viewingCosLimit,  gtsam::StereoCamera &camera, double * predictedScale=NULL);
+
+        /**
+         * @brief per-camera frustum test: returns bitmask (bit 0 = left, bit 1 = right), 0 if outside both
+         */
+        uint8_t isInFrustumVis(OrbslamMapPoint *pMP, float viewingCosLimit, gtsam::StereoCamera &camera, double *predictedScale = NULL);
 
 
         /**
