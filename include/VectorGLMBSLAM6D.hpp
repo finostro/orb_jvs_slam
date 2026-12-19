@@ -424,7 +424,6 @@ void print_map(const MapType & m)
 			bool eliminateLandmarksFirst_ = false; /**< constrain iSAM2 to eliminate landmarks before poses */
 			bool useRectifiedIntrinsics_ = false; /**< use the rectified camera matrix P1, not the raw calibration, for projection and unprojection */
 			bool fovFreezeOld_ = false; /**< with fovCacheTol: stop re-testing visibility from keyposes before minpose (changes results) */
-
 			/** Monocular measurement mode: "none" (baseline stereo-only), "additional" (Option 1: stereo + unmatched mono), "split" (Option 2: all mono, stereo only for birth) */
 			std::string monoMode_ = "none";
 			double monoPD_ = -1.0; /**< base per-camera monocular PD (<0: default 0.1 for additional, 0.2 for split) */
@@ -438,6 +437,22 @@ void print_map(const MapType & m)
 			std::vector<gtsam::noiseModel::Robust::shared_ptr> monoNoiseOct_; /**< 2D monocular noise per octave */
 			gtsam::Cal3_S2::shared_ptr monoCal_; /**< rectified pinhole calibration shared by left and right cameras */
 			gtsam::Pose3 rightCamPose_; /**< right rectified camera pose in left camera frame: translation (baseline, 0, 0) */
+			/** adaptiveKeypose: instead of every keypose_skip-th frame, frames are promoted to permanent keyposes, in order, when
+			 * a trigger fires (needs imu). Only promoted frames get birth landmarks; the rest are demoted when they leave the window.
+			 * Births enter every component at once with no detections, so promotion does not change any weight. */
+			bool adaptiveKeypose_ = false;
+			double kfMaxDt_ = 0.5;			 /**< promote once this many seconds passed since the last keypose (ORB-SLAM3 inertial) */
+			double kfMinDt_ = 0.15;			 /**< seconds since the last keypose before a visual trigger can fire (0.15 = 3 frames at 20 Hz) */
+			double kfRefRatio_ = 0.75;		 /**< overlap: promote when the fraction of the last keypose's mapped FoV landmarks still predicted in view drops below this */
+			double kfTrackRatio_ = 0.75;	 /**< track: promote when tracked landmarks < this * tracked at the last keypose; <= 0 disables */
+			int kfMinRefVis_ = 20;			 /**< overlap needs at least this many mapped landmarks in the last keypose's FoV */
+			int kfMinTracked_ = 15;			 /**< weak: promote a settled frame tracking fewer distinct landmarks */
+			double kfCloseDepth_ = 3.85;	 /**< close: depth limit of close points (35 baselines); <= 0 disables */
+			int kfMinCloseTracked_ = 25;	 /**< close: promote when fewer close points are tracked ... */
+			int kfMinCloseUnassoc_ = 20;	 /**< ... and at least this many close stereo points are unassociated */
+			double kfMinParallaxPx_ = 10;	 /**< close needs this median rotation-compensated parallax (px) from the last keypose */
+			int kfReactLag_ = 3;			 /**< frames at or before best_DA_max_detection_time - this are settled: DA-based triggers apply */
+			bool kfLog_ = false;			 /**< write resultFolder/keyframes.csv, one row per promotion */
 		} config;
 
 		/**
@@ -1767,6 +1782,239 @@ void print_map(const MapType & m)
 		int lastGraphWriteIteration_ = -1000000; /**< iteration of the last video/beststate_* write */
 		double insertionP_ = 0.5;
 
+		// adaptiveKeypose: frames promoted to permanent keyposes, in promotion (= frame) order; identical in every component
+		std::vector<char> promotedKeypose_;
+		std::vector<int> keyposeIndices_;
+		int nextLandmarkId_ = 0;
+		std::ofstream kfLogFile_;
+
+		/** whether frame k stays a keypose once it leaves the window */
+		bool isPermanentKeypose(int k) const
+		{
+			return config.adaptiveKeypose_ ? promotedKeypose_[k] != 0 : k % config.keypose_skip == 0;
+		}
+		/** the last permanent keypose at or before frame k */
+		int lastKeyposeBefore(int k) const
+		{
+			if (!config.adaptiveKeypose_)
+				return (k / config.keypose_skip) * config.keypose_skip;
+			return *(std::upper_bound(keyposeIndices_.begin(), keyposeIndices_.end(), k) - 1);
+		}
+		/** adaptiveKeypose: only frame 0 has births after constructGraph */
+		void initAdaptiveKeyposes()
+		{
+			if (!config.adaptiveKeypose_)
+				return;
+			promotedKeypose_.assign(components_[0].poses_.size(), 0);
+			promotedKeypose_[0] = 1;
+			keyposeIndices_ = {0};
+			nextLandmarkId_ = components_[0].landmarks_.empty() ? components_[0].numPoses_ : components_[0].landmarks_.back().id + 1;
+			for (auto &c : components_)
+			{
+				assert(c.landmarks_.size() == components_[0].landmarks_.size());
+				(void)c;
+			}
+			if (config.kfLog_)
+			{
+				kfLogFile_.open(config.resultFolder + "/keyframes.csv");
+				kfLogFile_ << "iteration,k,reason,gap,dt,overlap,nRefVis,nTracked,nTrackedRef,nCloseAssoc,nCloseUnassoc,parallaxPx,births\n";
+				kfLogFile_ << "0,0,init,0,0,,,,,,,," << components_[0].landmarks_.size() << "\n";
+			}
+		}
+		/**
+		 * adaptiveKeypose: make frame k a permanent keypose and give every component the same birth landmarks from its
+		 * stereo matches, with the same ids. They have no detections, so no weight changes. Promotion is in frame order
+		 * (fovCandidates and the noRelin scan rely on landmarks sorted by birth time). Not thread safe: call outside optimize.
+		 * @return the number of births
+		 */
+		/** set birth measurement indices and pose.initial_lm_id for a newly initialized birth landmark */
+		void finalizeBirthLandmark(OrbslamPose &pose, int m, OrbslamMapPoint &lm, int newId) const
+		{
+			if (isMonoSplit())
+			{
+				const int nL = pose.keypoints_left.size();
+				lm.birthMeas = -1;
+				lm.birthMeasL = pose.matches_left_to_right[m].queryIdx;
+				lm.birthMeasR = nL + pose.matches_left_to_right[m].trainIdx;
+				pose.initial_lm_id[lm.birthMeasL] = newId;
+				if (pose.initial_lm_id[lm.birthMeasR] < 0)
+					pose.initial_lm_id[lm.birthMeasR] = newId;
+			}
+			else
+			{
+				lm.birthMeas = m;
+				pose.initial_lm_id[m] = newId;
+			}
+		}
+		int promoteKeypose(int k)
+		{
+			assert(config.adaptiveKeypose_ && k > keyposeIndices_.back());
+			if (promotedKeypose_[k])
+				return 0;
+			promotedKeypose_[k] = 1;
+			keyposeIndices_.push_back(k);
+			int endId = -1;
+			for (auto &c : components_)
+			{
+				int edgeid = nextLandmarkId_;
+				for (int m = 0; m < (int)c.poses_[k].matches_left_to_right.size(); m++)
+				{
+					OrbslamMapPoint lm;
+					if (!initMapPoint(c.poses_[k], m, lm, edgeid))
+						continue;
+					finalizeBirthLandmark(c.poses_[k], m, lm, edgeid);
+					edgeid++;
+					c.landmarks_.push_back(std::move(lm));
+					c.landmarksResetProb_.push_back(0.0);
+					c.landmarksInitProb_.push_back(config.logExistenceOdds);
+					if (!c.lmInGraph.empty())
+						c.lmInGraph.push_back(0);
+				}
+				assert(endId < 0 || endId == edgeid);
+				assert(c.landmarks_.back().id - c.landmarks_[0].id + 1 == (int)c.landmarks_.size());
+				endId = edgeid;
+			}
+			int births = endId - nextLandmarkId_;
+			nextLandmarkId_ = endId;
+			return births;
+		}
+		/**
+		 * adaptiveKeypose: after optimize, scan the frames after the last keypose in order and promote those where a
+		 * trigger fires. Metrics are averaged over the finite-weight components with weights exp(logweight - max).
+		 *  time:    dt from the last keypose >= kfMaxDt
+		 *  overlap: (predictive, any frame in the window, from the FoV at the IMU-predicted pose) fraction of the last
+		 *           keypose's mapped FoV landmarks still in the FoV < kfRefRatio
+		 *  settled frames only (<= best_DA_max_detection_time - kfReactLag), from the associations:
+		 *  weak:    distinct tracked landmarks < kfMinTracked
+		 *  track:   tracked < kfTrackRatio * tracked at the last keypose
+		 *  close:   close tracked < kfMinCloseTracked, close unassociated >= kfMinCloseUnassoc, parallax >= kfMinParallaxPx
+		 * All but time need kfMinDt seconds since the last keypose. Both time limits allow 1 ms of stamp rounding.
+		 */
+		void maybePromoteKeyposes()
+		{
+			if (!config.adaptiveKeypose_)
+				return;
+			std::vector<double> w(components_.size(), 0);
+			double maxw = -std::numeric_limits<double>::infinity();
+			for (auto &c : components_)
+				if (std::isfinite(c.logweight_))
+					maxw = std::max(maxw, c.logweight_);
+			if (!std::isfinite(maxw))
+				return;
+			double sumw = 0;
+			for (size_t i = 0; i < components_.size(); i++)
+				if (std::isfinite(components_[i].logweight_))
+					sumw += w[i] = std::exp(components_[i].logweight_ - maxw);
+			for (auto &x : w)
+				x /= sumw;
+
+			const double f = config.camera_parameters_[0].fx;
+			auto tracked = [](const VectorGLMBComponent6D &c, int k) {
+				int n = 0, last = -1;
+				for (auto &a : c.DA_bimap_[k].right) // ordered by landmark id
+					if (a.first != last)
+						n++, last = a.first;
+				return n;
+			};
+			const int settledEnd = best_DA_max_detection_time_ - config.kfReactLag_;
+			const int kBegin = std::max(keyposeIndices_.back() + 1, minpose_);
+			for (int k = kBegin; k < maxpose_; k++)
+			{
+				if (!components_[0].poses_[k].isKeypose || components_[0].poses_[k].Z_.empty())
+					continue;
+				const int r = keyposeIndices_.back();
+				const int gap = k - r;
+				const double dt = components_[0].poses_[k].stamp - components_[0].poses_[r].stamp;
+				const bool settled = k <= settledEnd;
+				double overlap = 0, nRefVis = 0, nTracked = 0, nTrackedRef = 0, nCloseAssoc = 0, nCloseUnassoc = 0, parallax = 0;
+				for (size_t i = 0; i < components_.size(); i++)
+				{
+					if (w[i] == 0)
+						continue;
+					auto &c = components_[i];
+					const int id0 = c.landmarks_[0].id;
+					std::unordered_set<int> inK(c.poses_[k].fov_.begin(), c.poses_[k].fov_.end());
+					int refVis = 0, still = 0;
+					std::vector<double> px;
+					const auto &Rr = c.poses_[r].pose.rotation();
+					const auto tr = c.poses_[r].pose.translation(), tk = c.poses_[k].pose.translation();
+					for (int id : c.poses_[r].fov_)
+					{
+						auto &lm = c.landmarks_[id - id0];
+						if (lm.numDetections_ == 0)
+							continue;
+						refVis++;
+						if (!inK.count(id))
+							continue;
+						still++;
+						if (settled)
+						{
+							// rotation-compensated parallax: the landmark seen from k's position with r's orientation
+							gtsam::Point3 a = Rr.unrotate(gtsam::Point3(lm.position - tr)), b = Rr.unrotate(gtsam::Point3(lm.position - tk));
+							if (a.z() > 0 && b.z() > 0)
+								px.push_back(f * (a.head<2>() / a.z() - b.head<2>() / b.z()).norm());
+						}
+					}
+					nRefVis += w[i] * refVis;
+					overlap += w[i] * (refVis > 0 ? double(still) / refVis : 1.0);
+					if (!settled)
+						continue;
+					if (!px.empty())
+					{
+						std::nth_element(px.begin(), px.begin() + px.size() / 2, px.end());
+						parallax += w[i] * px[px.size() / 2];
+					}
+					nTracked += w[i] * tracked(c, k);
+					nTrackedRef += w[i] * tracked(c, r);
+					if (config.kfCloseDepth_ > 0)
+					{
+						auto &pose = c.poses_[k];
+						const int nL = pose.keypoints_left.size();
+						int ca = 0, cu = 0;
+						for (int m = 0; m < (int)pose.point_camera_frame.size(); m++)
+						{
+							double z = pose.point_camera_frame[m].z();
+							if (!(z > 0 && z < config.kfCloseDepth_))
+								continue;
+							bool isAssoc = isMonoSplit()
+								? (c.DA_bimap_[k].left.count(pose.matches_left_to_right[m].queryIdx) ||
+								   c.DA_bimap_[k].left.count(nL + pose.matches_left_to_right[m].trainIdx))
+								: (c.DA_bimap_[k].left.count(m) > 0);
+							if (isAssoc)
+								ca++;
+							else if (pose.stereo_points[m].uL() - pose.stereo_points[m].uR() >= config.stereo_init_min_disparity)
+								cu++;
+						}
+						nCloseAssoc += w[i] * ca;
+						nCloseUnassoc += w[i] * cu;
+					}
+				}
+				const char *reason = nullptr;
+				if (dt >= config.kfMaxDt_ - 1e-3)
+					reason = "time";
+				else if (dt >= config.kfMinDt_ - 1e-3)
+				{
+					if (nRefVis >= config.kfMinRefVis_ && overlap < config.kfRefRatio_)
+						reason = "overlap";
+					else if (settled && nTracked < config.kfMinTracked_)
+						reason = "weak";
+					else if (settled && nTrackedRef > 0 && nTracked < config.kfTrackRatio_ * nTrackedRef)
+						reason = "track";
+					else if (settled && config.kfCloseDepth_ > 0 && nCloseAssoc < config.kfMinCloseTracked_ &&
+							 nCloseUnassoc >= config.kfMinCloseUnassoc_ && parallax >= config.kfMinParallaxPx_)
+						reason = "close";
+				}
+				if (!reason)
+					continue;
+				int births = promoteKeypose(k);
+				if (kfLogFile_.is_open())
+					kfLogFile_ << iteration_ << "," << k << "," << reason << "," << gap << "," << dt << "," << overlap << "," << nRefVis << ","
+						   << (settled ? std::to_string(nTracked) : "") << "," << (settled ? std::to_string(nTrackedRef) : "") << ","
+						   << (settled ? std::to_string(nCloseAssoc) : "") << "," << (settled ? std::to_string(nCloseUnassoc) : "") << ","
+						   << (settled ? std::to_string(parallax) : "") << "," << births << std::endl;
+			}
+		}
+
 		// euroc dataset
 
 		// filenames
@@ -2167,12 +2415,12 @@ void print_map(const MapType & m)
 
 				c.poses_[k].pose = da1->second.trajectory[k].pose;	
 				if(k < minpose_){
-					bool new_is_keypose =  (k % config.keypose_skip == 0 );
+					bool new_is_keypose = isPermanentKeypose(k);
 					c.poses_[k].isKeypose = new_is_keypose;
 
 					if (!c.poses_[k].isKeypose){
 						
-						c.poses_[k].referenceKeypose = (k / config.keypose_skip) * config.keypose_skip;
+						c.poses_[k].referenceKeypose = lastKeyposeBefore(k);
 						c.poses_[k].transformFromReferenceKeypose = c.poses_[c.poses_[k].referenceKeypose].pose.transformPoseTo(c.poses_[k].pose);
 
 						// iterate a copy: dropping a landmark's last other detection erases all its entries in that frame, which can be this frame (a twin at another octave)
@@ -2776,6 +3024,37 @@ void print_map(const MapType & m)
 			config.useRectifiedIntrinsics_ = node["useRectifiedIntrinsics"].as<bool>();
 		if (node["fovFreezeOld"])
 			config.fovFreezeOld_ = node["fovFreezeOld"].as<bool>();
+		if (node["adaptiveKeypose"])
+			config.adaptiveKeypose_ = node["adaptiveKeypose"].as<bool>();
+		if (node["kfMaxDt"])
+			config.kfMaxDt_ = node["kfMaxDt"].as<double>();
+		if (node["kfMinDt"])
+			config.kfMinDt_ = node["kfMinDt"].as<double>();
+		if (node["kfRefRatio"])
+			config.kfRefRatio_ = node["kfRefRatio"].as<double>();
+		if (node["kfTrackRatio"])
+			config.kfTrackRatio_ = node["kfTrackRatio"].as<double>();
+		if (node["kfMinRefVis"])
+			config.kfMinRefVis_ = node["kfMinRefVis"].as<int>();
+		if (node["kfMinTracked"])
+			config.kfMinTracked_ = node["kfMinTracked"].as<int>();
+		if (node["kfCloseDepth"])
+			config.kfCloseDepth_ = node["kfCloseDepth"].as<double>();
+		if (node["kfMinCloseTracked"])
+			config.kfMinCloseTracked_ = node["kfMinCloseTracked"].as<int>();
+		if (node["kfMinCloseUnassoc"])
+			config.kfMinCloseUnassoc_ = node["kfMinCloseUnassoc"].as<int>();
+		if (node["kfMinParallaxPx"])
+			config.kfMinParallaxPx_ = node["kfMinParallaxPx"].as<double>();
+		if (node["kfReactLag"])
+			config.kfReactLag_ = node["kfReactLag"].as<int>();
+		if (node["kfLog"])
+			config.kfLog_ = node["kfLog"].as<bool>();
+		if (config.adaptiveKeypose_ && !config.imu_)
+		{
+			std::cerr << "adaptiveKeypose needs imu: the motion prior links consecutive frames only\n";
+			exit(1);
+		}
 
 		if (node["monoMode"])
 			config.monoMode_ = node["monoMode"].as<std::string>();
@@ -3124,6 +3403,7 @@ void print_map(const MapType & m)
 		for (auto &c:components_){
 			checkNumDet(c);
 		}
+		initAdaptiveKeyposes();
 			
 		
 		
@@ -3185,10 +3465,18 @@ void print_map(const MapType & m)
 									std::min(maxpose_ - 2 * config.numPosesToOptimize_,
 											 best_DA_max_detection_time_ - config.numPosesToOptimize_));
 			}
-			// poses before minpose_ are keyposes only at multiples of keypose_skip
+			// poses before minpose_ are keyposes only at multiples of keypose_skip (adaptiveKeypose: the promoted frames)
 			daMinpose_ = minpose_;
 			if (config.daExtraKeyposes_ > 0 && minpose_ > 0 && (config.daExtraEveryN_ <= 1 || iteration_ % config.daExtraEveryN_ == 0))
-				daMinpose_ = std::max(0, (minpose_ - 1) / config.keypose_skip * config.keypose_skip - (config.daExtraKeyposes_ - 1) * config.keypose_skip);
+			{
+				if (config.adaptiveKeypose_)
+				{
+					int i = std::upper_bound(keyposeIndices_.begin(), keyposeIndices_.end(), minpose_ - 1) - keyposeIndices_.begin() - 1;
+					daMinpose_ = keyposeIndices_[std::max(0, i - (config.daExtraKeyposes_ - 1))];
+				}
+				else
+					daMinpose_ = std::max(0, (minpose_ - 1) / config.keypose_skip * config.keypose_skip - (config.daExtraKeyposes_ - 1) * config.keypose_skip);
+			}
 			for (auto &c : components_)
 			{
 				c.maxpose_ = maxpose_;
@@ -3199,6 +3487,7 @@ void print_map(const MapType & m)
 					  << best_DA_max_detection_time_ << "  " << minpose_ << "\n";
 			std::cout << "iteration: " << iteration_ << " / " << numSteps << "\n";
 			optimize(config.numLevenbergIterations_);
+			maybePromoteKeyposes();
 			if (config.rebuildIsamOnResample_ || config.isamCacheSize_ > 0 || config.isamPersistentSharing_)
 			{
 				std::ofstream sf(config.resultFolder + "/resample_stats.txt");
@@ -7596,7 +7885,6 @@ void print_map(const MapType & m)
 				c.poses_[k].initial_lm_id.assign(nL + nR, -1);
 			}
 
-			const int nL = c.poses_[k].keypoints_left.size();
 			for (int m = 0; m < nStereo; m++)
 			{
 				OrbslamMapPoint lm;
@@ -7610,24 +7898,11 @@ void print_map(const MapType & m)
 				}
 				cam_unproject(c.poses_[k].stereo_points[m], c.poses_[k].point_camera_frame[m]);
 
-				if (k % config.keypose_skip == 0)
+				if (config.adaptiveKeypose_ ? k == 0 : k % config.keypose_skip == 0)
 				{
 					if (initMapPoint(c.poses_[k], m, lm, edgeid))
 					{
-						if (isMonoSplit())
-						{
-							lm.birthMeas = -1;
-							lm.birthMeasL = c.poses_[k].matches_left_to_right[m].queryIdx;
-							lm.birthMeasR = nL + c.poses_[k].matches_left_to_right[m].trainIdx;
-							c.poses_[k].initial_lm_id[lm.birthMeasL] = edgeid;
-							if (c.poses_[k].initial_lm_id[lm.birthMeasR] < 0)
-								c.poses_[k].initial_lm_id[lm.birthMeasR] = edgeid;
-						}
-						else
-						{
-							lm.birthMeas = m;
-							c.poses_[k].initial_lm_id[m] = edgeid;
-						}
+						finalizeBirthLandmark(c.poses_[k], m, lm, edgeid);
 						edgeid++;
 						c.landmarks_.push_back(lm);
 						assert(c.landmarks_.back().birthPose == &c.poses_[k]);
