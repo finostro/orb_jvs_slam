@@ -435,6 +435,7 @@ void print_map(const MapType & m)
 			int kfMinCloseUnassoc_ = 20;	 /**< ... and at least this many close stereo points are unassociated */
 			double kfMinParallaxPx_ = 10;	 /**< close needs this median rotation-compensated parallax (px) from the last keypose */
 			int kfReactLag_ = 3;			 /**< frames at or before best_DA_max_detection_time - this are settled: DA-based triggers apply */
+			double maxPoseStep_ = 0.2;	 /**< reject a component (weight -inf) if consecutive window poses are further apart than this [m]; <=0 disables */
 			bool kfSettledOnly_ = false;	 /**< promote only settled frames: time and overlap wait for the frame to settle too */
 			bool kfLog_ = false;			 /**< write resultFolder/keyframes.csv, one row per promotion */
 		} config;
@@ -2799,6 +2800,8 @@ void print_map(const MapType & m)
 			config.kfMinParallaxPx_ = node["kfMinParallaxPx"].as<double>();
 		if (node["kfReactLag"])
 			config.kfReactLag_ = node["kfReactLag"].as<int>();
+		if (node["maxPoseStep"])
+			config.maxPoseStep_ = node["maxPoseStep"].as<double>();
 		if (node["kfSettledOnly"])
 			config.kfSettledOnly_ = node["kfSettledOnly"].as<bool>();
 		if (node["kfLog"])
@@ -3876,9 +3879,9 @@ void print_map(const MapType & m)
 			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0 || config.isamPersistentSharing_) ? daHash(pair.first) : 0;
 
 
-			for ( int numpose =minpose_+1 ; numpose < maxpose_; numpose++){
+			for ( int numpose =minpose_+1 ; config.maxPoseStep_ > 0 && numpose < maxpose_; numpose++){
 				double dist = (c.poses_[numpose].pose.translation()-c.poses_[numpose-1].pose.translation()).norm();
-				if (dist>0.2){
+				if (dist>config.maxPoseStep_){
 					std::cout << termcolor::red << "dist to high setting w to -inf"  << "\n";
 					// std::cout << "loglikelihood " << c.odometries_[numpose-1]->error(c.current_estimate) << "\n";
 					std::cout << "dist " << dist << "\n" << termcolor::reset ;
