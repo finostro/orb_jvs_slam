@@ -4213,22 +4213,6 @@ void print_map(const MapType & m)
 			auto pair = std::make_pair(c.DA_bimap_, to_insert);
 			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0 || config.isamPersistentSharing_) ? daHash(pair.first) : 0;
 
-
-			for ( int numpose =minpose_+1 ; numpose < maxpose_; numpose++){
-				double dist = (c.poses_[numpose].pose.translation()-c.poses_[numpose-1].pose.translation()).norm();
-				if (dist>0.2){
-					std::cout << termcolor::red << "dist to high setting w to -inf"  << "\n";
-					// std::cout << "loglikelihood " << c.odometries_[numpose-1]->error(c.current_estimate) << "\n";
-					std::cout << "dist " << dist << "\n" << termcolor::reset ;
-				
-					c.logweight_ = -std::numeric_limits<double>::infinity();
-					rebuildIsam(c);
-					break;
-				}
-				
-
-				//assert (dist<0.1);
-			}
 			trace_row.logweight = c.logweight_;
 			trace_row.max_detection_time = max_detection_time_;
 			if (trace_row.frontier_k >= 0)
