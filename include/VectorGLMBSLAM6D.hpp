@@ -435,6 +435,7 @@ void print_map(const MapType & m)
 			int kfMinCloseUnassoc_ = 20;	 /**< ... and at least this many close stereo points are unassociated */
 			double kfMinParallaxPx_ = 10;	 /**< close needs this median rotation-compensated parallax (px) from the last keypose */
 			int kfReactLag_ = 3;			 /**< frames at or before best_DA_max_detection_time - this are settled: DA-based triggers apply */
+			bool kfSettledOnly_ = false;	 /**< promote only settled frames: time and overlap wait for the frame to settle too */
 			bool kfLog_ = false;			 /**< write resultFolder/keyframes.csv, one row per promotion */
 		} config;
 
@@ -1645,6 +1646,7 @@ void print_map(const MapType & m)
 		 *  track:   tracked < kfTrackRatio * tracked at the last keypose
 		 *  close:   close tracked < kfMinCloseTracked, close unassociated >= kfMinCloseUnassoc, parallax >= kfMinParallaxPx
 		 * All but time need kfMinDt seconds since the last keypose. Both time limits allow 1 ms of stamp rounding.
+		 * kfSettledOnly: only settled frames are considered at all, so every trigger sees settled associations.
 		 */
 		void maybePromoteKeyposes()
 		{
@@ -1682,6 +1684,8 @@ void print_map(const MapType & m)
 				const int gap = k - r;
 				const double dt = components_[0].poses_[k].stamp - components_[0].poses_[r].stamp;
 				const bool settled = k <= settledEnd;
+				if (config.kfSettledOnly_ && !settled)
+					break; // settled frames are a prefix of the scan
 				double overlap = 0, nRefVis = 0, nTracked = 0, nTrackedRef = 0, nCloseAssoc = 0, nCloseUnassoc = 0, parallax = 0;
 				for (size_t i = 0; i < components_.size(); i++)
 				{
@@ -2795,6 +2799,8 @@ void print_map(const MapType & m)
 			config.kfMinParallaxPx_ = node["kfMinParallaxPx"].as<double>();
 		if (node["kfReactLag"])
 			config.kfReactLag_ = node["kfReactLag"].as<int>();
+		if (node["kfSettledOnly"])
+			config.kfSettledOnly_ = node["kfSettledOnly"].as<bool>();
 		if (node["kfLog"])
 			config.kfLog_ = node["kfLog"].as<bool>();
 		if (config.adaptiveKeypose_ && !config.imu_)
