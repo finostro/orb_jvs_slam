@@ -1,0 +1,859 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>EuRoC parameter sweeps</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: heading and findings, one error-over-time panel per sequence, then the full results table */
+:root {
+  --bg: #fbfbfa; --surface: #ffffff; --fg: #1d2127; --muted: #5d6570; --line: #e3e6ea; --grid: #eef0f2;
+  --n0: #1d2127; --n3: #2a78d6; --n5: #eb6834; --n20: #1baf7a; --n100: #6250d6; --n2000: #c98500; --best: #e9f2fc;
+  --display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #16181b; --surface: #1c1f23; --fg: #e8eaed; --muted: #9aa2ad; --line: #2e3238; --grid: #262a2f;
+  --n0: #e8eaed; --n3: #3987e5; --n5: #d95926; --n20: #199e70; --n100: #9085e9; --n2000: #eda100; --best: #1d2c3f; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #16181b; --surface: #1c1f23; --fg: #e8eaed; --muted: #9aa2ad; --line: #2e3238; --grid: #262a2f;
+  --n0: #e8eaed; --n3: #3987e5; --n5: #d95926; --n20: #199e70; --n100: #9085e9; --n2000: #eda100; --best: #1d2c3f; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--body); line-height: 1.5; }
+main { max-width: 1100px; margin: 0 auto; padding-block: 28px 40px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: grid; gap: 18px; }
+main > * { min-width: 0; }
+h1 { font-family: var(--display); font-weight: 600; font-size: 1.6rem; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h2 { font-family: var(--display); font-weight: 600; font-size: 1.1rem; margin: 0; }
+.sub { color: var(--muted); margin: 4px 0 0; max-width: 75ch; }
+.findings { margin: 0; padding-left: 1.2em; max-width: 80ch; display: grid; gap: 4px; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 14px 6px; display: grid; gap: 6px; min-width: 0; }
+.phead { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 18px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 0.82rem; color: var(--muted); }
+.key { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.key i { width: 18px; height: 0; border-top: 2px solid; display: inline-block; }
+.key b { font-family: var(--mono); font-weight: 500; color: var(--fg); font-size: 0.8rem; }
+.plot { height: 250px; }
+.cap { font-size: 0.82rem; color: var(--muted); margin: 0; max-width: 90ch; }
+.scrollx { overflow-x: auto; max-width: 100%; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; font-size: 0.84rem; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 7px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
+tbody tr.sep td { border-top: 1px dashed var(--line); }
+th { color: var(--muted); font-weight: 500; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; vertical-align: bottom; }
+tbody tr.first td { border-top: 2px solid var(--line); }
+td.num { font-family: var(--mono); font-size: 0.8rem; }
+td.best { background: var(--best); font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 6px; vertical-align: -1px; }
+.delta { color: var(--muted); }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.lbl { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 500; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { font: inherit; font-size: 0.88rem; background: var(--surface); color: var(--fg); border: 0; border-left: 1px solid var(--line); padding: 5px 16px; cursor: pointer; min-height: 32px; }
+.seg button:first-child { border-left: 0; }
+.seg button[aria-pressed=true] { background: var(--fg); color: var(--bg); }
+.seg button:focus-visible { outline: 2px solid var(--n3); outline-offset: -2px; }
+.tw { font-size: 0.75rem; color: var(--muted); }
+:root {
+  --gt: #9aa1a9; --meas: #d3d7dc; --measSel: #5d6570; --kfSel: #1d2127; --accent: #d95926;
+  --ramp: #86b6ef,#6da7ec,#5598e7,#3987e5,#2a78d6,#256abf,#1c5cab,#184f95,#104281,#0d366b;
+  --lmramp: #fbd3b6,#f6ae80,#ef8a52,#eb6834,#c9501f,#9c3c15;
+  --cat: #2a78d6,#eb6834,#1baf7a,#eda100,#e87ba4,#008300,#6250d6,#e34948; --bit: #1d2127; --bit0: #eef0f2; --hov: #f3f5f7;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --gt: #6c737c; --meas: #3a3f46; --measSel: #b4bcc6; --kfSel: #e8eaed; --accent: #eb6834;
+  --ramp: #184f95,#1c5cab,#256abf,#2a78d6,#3987e5,#5598e7,#6da7ec,#86b6ef,#9ec5f4,#cde2fb;
+  --lmramp: #9c3c15,#c9501f,#eb6834,#ef8a52,#f6ae80,#fbd3b6;
+  --cat: #3987e5,#d95926,#199e70,#c98500,#d55181,#008300,#9085e9,#e66767; --bit: #e8eaed; --bit0: #2a2e34; --hov: #23272c } }
+:root[data-theme="dark"] {
+  --gt: #6c737c; --meas: #3a3f46; --measSel: #b4bcc6; --kfSel: #e8eaed; --accent: #eb6834;
+  --ramp: #184f95,#1c5cab,#256abf,#2a78d6,#3987e5,#5598e7,#6da7ec,#86b6ef,#9ec5f4,#cde2fb;
+  --lmramp: #9c3c15,#c9501f,#eb6834,#ef8a52,#f6ae80,#fbd3b6;
+  --cat: #3987e5,#d95926,#199e70,#c98500,#d55181,#008300,#9085e9,#e66767; --bit: #e8eaed; --bit0: #2a2e34; --hov: #23272c }
+#tbl tbody tr { cursor: pointer; }
+#tbl tbody tr:hover td, #tbl tbody tr.cur td { background: var(--hov); }
+#tbl tbody tr.cur td:nth-child(3) { box-shadow: inset 3px 0 0 var(--accent); }
+#insp { display: grid; gap: 14px; min-width: 0; }
+#insp > * { min-width: 0; }
+h3 { font-family: var(--display); font-weight: 600; font-size: 0.98rem; margin: 0; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px 28px; padding: 12px 0; border-block: 1px solid var(--line); }
+.stat { display: grid; gap: 2px; }
+.stat span { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.stat b { font-family: var(--mono); font-weight: 500; font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.controls { display: grid; gap: 10px; font-size: 0.88rem; }
+label.chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; min-height: 32px; }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+.dual { position: relative; flex: 1 1 360px; min-width: 0; height: 32px; }
+.dual .track { position: absolute; left: 8px; right: 8px; top: 14px; height: 4px; border-radius: 2px; background: var(--line); }
+.dual .fill { position: absolute; top: 0; bottom: 0; border-radius: 2px; background: var(--accent); }
+.dual input[type=range] { position: absolute; inset: 0; width: 100%; height: 32px; margin: 0; background: none; pointer-events: none; -webkit-appearance: none; appearance: none; }
+.dual input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 32px; }
+.dual input[type=range]::-moz-range-track { background: transparent; }
+.dual input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; box-sizing: border-box; pointer-events: auto; width: 16px; height: 16px; margin-top: 8px; border-radius: 50%; background: var(--accent); border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--accent); cursor: grab; }
+.dual input[type=range]::-moz-range-thumb { pointer-events: auto; width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--accent); cursor: grab; }
+.inum { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); color: var(--muted); font-size: 0.85rem; }
+.inum input { width: 5.5em; font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+select { font: inherit; font-size: 0.85rem; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; min-height: 30px; }
+.status { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); min-height: 1.3em; }
+[hidden] { display: none !important; }
+.p3 { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; min-width: 0; }
+#plot3d { height: min(72vh, 680px); min-height: 380px; }
+.sw { width: 22px; height: 0; border-top: 2px solid var(--gt); display: inline-block; }
+.grad { width: 60px; height: 6px; border-radius: 3px; display: inline-block; }
+.btn { font: inherit; font-size: 0.85rem; background: var(--surface); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; min-height: 32px; }
+.cands { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 14px; }
+.cands > div { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.cbox { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table.ct { font-size: 0.8rem; }
+table.ct th, table.ct td { padding: 5px 10px; text-align: right !important; }
+table.ct th:first-child, table.ct td:first-child { text-align: left !important; }
+table.ct thead th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+table.ct tbody tr { cursor: pointer; }
+table.ct tbody tr:hover td { background: var(--hov); }
+table.ct tbody tr.on td { background: var(--best); }
+.lmcards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 12px; }
+.lmcard { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: start; font-size: 0.82rem; }
+.lmcard h3 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 0.95rem; font-weight: 500; display: flex; align-items: center; gap: 8px; }
+.lmcard dl { margin: 0; display: grid; grid-template-columns: auto auto; gap: 1px 10px; font-variant-numeric: tabular-nums; }
+.lmcard dt { color: var(--muted); }
+.lmcard dd { margin: 0; font-family: var(--mono); font-size: 0.78rem; white-space: nowrap; }
+#insp .dot { flex: none; }
+canvas.bits { width: 96px; height: 96px; image-rendering: pixelated; border-radius: 4px; }
+table.pairs { font-size: 0.82rem; }
+table.pairs th, table.pairs td { text-align: right !important; padding: 6px 10px; }
+table.pairs th:first-child, table.pairs td:first-child { text-align: left !important; }
+table.pairs td.verdict { text-align: left !important; white-space: normal; min-width: 18em; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+.crops { display: flex; flex-wrap: wrap; gap: 6px; }
+.crops canvas { flex: 1 1 200px; max-width: 100%; }
+.gallery figure { margin: 0; padding: 8px; display: grid; gap: 6px; align-content: start; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.gallery figure.wide { grid-column: 1 / -1; }
+.gallery canvas { width: 100%; height: auto; aspect-ratio: 1; border-radius: 4px; cursor: zoom-in; display: block; background: var(--bit0); }
+.gallery figure.wide canvas { cursor: zoom-out; }
+.gallery figcaption { font-size: 0.78rem; display: grid; gap: 2px; align-content: start; }
+.gallery figcaption b { font-weight: 500; font-family: var(--mono); }
+.det { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+.det .dot { width: 8px; height: 8px; margin-right: 4px; vertical-align: 0; }
+.det span.v { color: var(--fg); }
+.dwgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 14px; }
+.dwgrid .plot { height: 260px; }
+.mk { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; vertical-align: -1px; }
+.mk.f { background: currentColor; }
+.st { font-size: 0.78rem; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); white-space: nowrap; }
+.st.bad { color: var(--muted); border-style: dashed; }
+#dwtbl tbody tr[data-insp], #cvtbl tbody tr[data-insp] { cursor: pointer; }
+#dwtbl tbody tr[data-insp]:hover td, #cvtbl tbody tr[data-insp]:hover td { background: var(--hov, var(--grid)); }
+#dwtbl tbody tr.cur td, #cvtbl tbody tr.cur td { background: var(--best); }
+#dwtbl tr.first td { border-top: 2px solid var(--line); }
+code.cmd { user-select: all; font-family: var(--mono); font-size: 0.78rem; color: var(--fg); background: var(--bit0); padding: 2px 6px; border-radius: 4px; overflow-wrap: anywhere; }
+</style>
+<main>
+  <header>
+    <h1>EuRoC parameter sweeps</h1>
+    <p class="sub">Single-seed runs on EuRoC V201, V202 and V203, built from <code>experiments/results</code> by <code>build.py</code>. Three sweeps: <a href="#dx">daExtraKeyposes</a>, <a href="#dw">descriptor weight</a> and <a href="#cv">calibrated-set variants</a>, then the <a href="#insp">landmark inspector</a>. Plain-text tables are in <code>RESULTS.md</code>.</p>
+  </header>
+  <section id="dx" style="display:grid;gap:14px">
+  <header>
+    <h2>daExtraKeyposes</h2>
+    <p class="sub">EuRoC V201, V202 and V203 with keypose skip 15 and a 10-frame window. <code>daExtraKeyposes</code> = N lets the Gibbs sampler, merges and splits also change the data associations of the N keyposes before the window (N × 15 frames back). N = 0 is the baseline. N = all (<code>daExtraKeyposes: 2000</code>) reaches back to frame 0, so every keypose's associations stay open to change for the whole run. Each setting ran with twin merging (<code>mergeTwins</code>) on and off; merge and split stay on in both. One run per setting (seed 1, 2700 iterations).</p>
+  </header>
+  <ul class="findings">
+    <li>No value of N beats the baseline beyond run-to-run noise. On V201 and V202 every run, including N = all, lands within about 2 mm of N = 0, with or without twin merging, and with no trend in N.</li>
+    <li>N = all costs 1.4–1.5× the baseline runtime and 0.2–0.6 GB more peak memory, for no accuracy gain.</li>
+    <li>Turning twin merging off changes ATE by about 2 mm at most on V201 and V202, in either direction, but leaves 28–32% more landmarks at N = 0.</li>
+    <li>On V203, N = 0 is best in both sets; every N &gt; 0 is 10–17 mm worse. All runs on V203 stall near frame 1007 of 1921, so its ATE covers only the first half. That is about 67 keyposes, so N = 100 already reaches frame 0 and N = all reproduces it exactly.</li>
+    <li>Larger N raises merges and cuts splits in both sets. With twin merging on, small N (3–20) leaves 13–21% fewer landmarks and 11–19% fewer associated measurements; the cut shrinks as N grows, and at N = all landmarks are back within 3% of baseline (V201 +3%) while associated measurements stay 6–7% lower. With twin merging off, landmarks drop 1–6% and associated measurements rise 0–6%.</li>
+  </ul>
+  <div class="row"><span class="lbl">Twin merging in plots</span><div class="seg" role="group" aria-label="Twin merging"><button id="twOn" aria-pressed="true">On</button><button id="twOff" aria-pressed="false">Off</button></div></div>
+  <div id="panels" style="display:grid;gap:14px"></div>
+  <h2>All runs</h2>
+  <div class="scrollx"><table id="tbl"></table></div>
+  <p class="cap">ATE: RMSE after a rigid alignment, over the frames the run covered. Δ: change from N = 0 on the same sequence with the same twin-merging setting. Frames covered: frames up to the last one with an associated measurement; % of sequence is that over the sequence length (V201 2,280, V202 2,348, V203 1,921 frames). Associated: measurements assigned to a landmark in the final best hypothesis. Merges, splits and twin merges (zero with twin merging off) are the moves applied over the whole run, summed over all 12 components. The shaded cell is each sequence's lowest ATE across both sets.</p>
+  </section>
+  <section id="dw" style="display:grid;gap:14px">
+    <h2>Descriptor weight (twin merging off, N = all)</h2>
+    <p class="sub">Starting from N = all with twin merging off, these runs weaken <code>descriptorLogWeight</code> (log-likelihood per bit of left + right Hamming distance) from −2 toward −0.059, the slope fitted from V201 data. Three sets: <b>κ = −150</b> changes only the weight. <b>75-bit</b> and <b>100-bit threshold</b> also scale <code>scaleLogWeight</code> (10·|w|), <code>logKappa</code> and <code>logExistenceOdds</code> (both w·T + scaleLogWeight − 2.76), so an association at 0 px error ties with clutter at T bits whatever the weight; this also tightens the pixel threshold, to about √(2·|w|·T) px. <b>Calibrated</b> is the full set estimated from V201 data: <code>PD</code> 0.2, <code>logKappa</code> −24, <code>logExistenceOdds</code> −3.4, −0.059 per bit, <code>scaleLogWeight</code> 1.</p>
+    <ul class="findings" id="dwFind">
+      <li>With κ fixed at −150, a weaker weight helps V201 and V202: −1 per bit gives 21.0 and 15.3 mm against 26.2 and 18.1 mm at −2. But on V203 every weaker weight collapses (the best hypothesis ends with no associations), and −0.059 also collapses on V202. With clutter at −150, almost any candidate inside the 200-bit gate beats clutter, so wrong matches flood in.</li>
+      <li>Holding the bit threshold fixed instead makes the weak weights fail the other way: the pixel threshold shrinks to about 3–5 px at −0.12 and −0.059, too few associations survive, and those runs stall or never get past the first keyposes.</li>
+      <li>The 100-bit threshold beats 75 bits at every weight that completes on V201 and V202. Its best is −0.5 per bit: 20.7 and 16.6 mm. The threshold sets keep 12–67% fewer associations than κ = −150 at the same weight.</li>
+      <li>The calibrated set has the lowest ATE of every run on this page on V201 (18.9 mm) and V202 (14.7 mm), and keeps 9% more landmarks on V202 and 29% more on V203. Its per-bit weight is the one that collapses with κ = −150, so the gain comes from changing PD, κ, existence and the octave score together.</li>
+      <li>No setting gets through V203. The calibrated set stops where the baseline does (frame 1,009) with 72.0 mm against 100.3 mm. −2 per bit at the 100-bit threshold (κ −183) gets furthest, to frame 1,197 (62%), at 70.6 mm.</li>
+    </ul>
+    <div class="row"><div class="legend" id="dwKey"></div></div>
+    <div class="dwgrid" id="dwPlots"></div>
+    <div class="scrollx"><table id="dwtbl"></table></div>
+    <p class="cap">−2 · κ −150 is the N = all, twins-off run from the table above; its descriptor threshold is about 84 bits. Status: <i>full</i> reaches the end of the sequence; <i>stalled</i> stops tracking early, so its ATE covers only the frames it reached; <i>collapsed</i> runs end with a best hypothesis that has no associations, so their trajectory and ATE mean nothing; <i>stuck at start</i> never gets past the first keyposes. Δ ATE: change from −2 · κ −150 on the same sequence. Click a row (full or stalled runs) to load it in the inspector below.</p>
+  </section>
+  <section id="cv" style="display:grid;gap:14px">
+    <h2>Calibrated-set variants (twin merging off, N = all)</h2>
+    <p class="sub">Each variant changes one thing in the calibrated set: the stereo pixel noise σ and its growth per octave (<code>stereoInfo</code>, <code>stereoSigmaOctaveScale</code>), the Huber kernel on stereo factors (<code>stereoHuberK</code>), or the ungated Metropolis merge move (<code>mergeMHTries</code>: up to 20 landmark pairs per component and iteration within 10 cm and 60 descriptor bits, accepted with probability min(1, exp Δ weight)). Duplicate pairs: final-map landmark pairs within 10 cm and ≤ 60 bits.</p>
+    <ul class="findings">
+      <li>No noise or Huber variant beats the calibrated set: 20.9–22.6 mm against 18.9 mm on V201 and 14.7–15.8 mm against 14.7 mm on V202. The Huber kernel has no consistent effect.</li>
+      <li>On V203 every variant stalls near frame 1,009, and ATE over those frames ranges from 65 to 173 mm, so V203 differences are noise.</li>
+      <li>The merge move halves the duplicate pairs (626 → 290, 686 → 283, 255 → 131) and leaves 6–13% fewer landmarks, at the same runtime. ATE is unchanged on V202 (14.8 mm) and worse on V201 (22.8 mm), on a single seed.</li>
+    </ul>
+    <div class="scrollx"><table id="cvtbl"></table></div>
+    <p class="cap">Δ ATE: change from the calibrated set on the same sequence. Merges accepted / tried: the merge move only. Click a row to load it in the inspector below.</p>
+  </section>
+  <section id="insp">
+    <h2>Landmark inspector</h2>
+    <p class="cap">Loads one run's final best hypothesis: landmarks, keyposes and associated measurements, aligned to ground truth like the ATE. Click a row in the table above, or pick a run here. The two candidate lists flag pairs that may be one point mapped twice (missed merges) and landmarks whose detections disagree (bad merges); click a row to inspect it, or click landmarks in the 3D view.</p>
+    <div class="row">
+      <span class="lbl">Sequence</span><div class="seg" role="group" aria-label="Sequence" id="iSeq"></div>
+      <span class="lbl">Twin merging</span><div class="seg" role="group" aria-label="Twin merging" id="iTw"></div>
+      <span class="lbl">N</span><div class="seg" role="group" aria-label="daExtraKeyposes" id="iN"></div>
+      <label class="inum" id="lArm">arm <select id="iArm" aria-label="Arm with twin merging off and N = all"></select></label>
+      <span class="status" id="iLoad"></span>
+    </div>
+    <div class="stats" id="stats"></div>
+    <div class="controls">
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="tLm" checked><span>Landmarks (<span id="nLm"></span>)</span></label>
+        <span class="lbl">Measurements</span>
+        <div class="seg" role="group" aria-label="Measurement display" id="mSeg">
+          <button data-m="off" aria-pressed="true">Off</button><button data-m="all" aria-pressed="false">All</button><button data-m="one" aria-pressed="false">Frame k</button><button data-m="range" aria-pressed="false">Frames k–j</button>
+        </div>
+      </div>
+      <div class="row" id="rowK" hidden>
+        <div class="dual" id="dual"><div class="track"><div class="fill" id="fill"></div></div><input type="range" id="kR" min="0" step="1" aria-label="frame k"><input type="range" id="jR" min="0" step="1" aria-label="frame j"></div>
+        <label class="inum">k <input type="number" id="kN" min="0" step="1"></label>
+        <label class="inum" id="labJ">j <input type="number" id="jN" min="0" step="1"></label>
+      </div>
+      <div class="status" id="status"></div>
+    </div>
+    <div class="p3"><div id="plot3d" role="img" aria-label="3D trajectory of the estimate colored by error, with ground truth, landmarks and measurements"></div></div>
+    <p class="cap"><span class="key"><span class="sw"></span>Ground truth</span> <span class="key"><span class="grad" id="grad"></span><span>Estimate, error 0 → <span id="maxE"></span> mm</span></span> <span class="key"><span class="grad" id="lmgrad"></span><span>Landmarks, 1 → <span id="lnMax"></span> detections (log)</span></span> Drag to rotate, scroll to zoom. Click a landmark to select it (up to 8; an extra one replaces the oldest), click it again to deselect it. Only keyposes carry measurements; Frame k snaps to the nearest keypose. Axes are clipped to the central 99% of landmarks.</p>
+    <div class="cands">
+      <div>
+        <h3>Possible missed merges</h3>
+        <div class="row">
+          <label class="inum">within <input type="number" id="cDist" min="1" max="50" step="1" value="10"> cm</label>
+          <label class="inum">≤ <input type="number" id="cBits" min="0" max="256" step="1" value="60"> bits</label>
+          <label class="chk"><input type="checkbox" id="cSep"><span>never in the same frame</span></label>
+        </div>
+        <div class="cbox" id="missBox"></div>
+        <p class="cap" id="missCap"></p>
+      </div>
+      <div>
+        <h3>Possible bad merges</h3>
+        <div class="row">
+          <label class="inum">sort by <select id="bSort"><option value="dmax">max detection–landmark bits</option><option value="dmed">median detection–landmark bits</option><option value="emax">max reprojection error</option><option value="emed">median reprojection error</option></select></label>
+          <label class="inum">≥ <input type="number" id="bMin" min="2" max="100" step="1" value="3"> detections</label>
+        </div>
+        <div class="cbox" id="badBox"></div>
+        <p class="cap" id="badCap"></p>
+      </div>
+    </div>
+    <div class="row"><button class="btn" id="clearSel">Clear selection</button><span class="status" id="selStatus">No landmarks selected.</span></div>
+    <section id="inspect" hidden style="display:grid;gap:12px;min-width:0">
+      <div class="lmcards" id="lmcards"></div>
+      <div class="scrollx" id="pairsWrap"></div>
+      <p class="cap" id="pairsCap"></p>
+      <p class="cap" id="mtCmd"></p>
+      <p class="cap" id="galCap"></p>
+      <div class="gallery" id="gallery"></div>
+      <div class="row"><button class="btn" id="more" hidden>Show more frames</button></div>
+    </section>
+  </section>
+</main>
+<script src="lib/plotly.min.js"></script>
+<script>
+// data/*.js files call window.__load(key, payload); a string payload is gzip + base64 JSON
+(function () {
+  const wait = new Map();
+  window.__load = (key, p) => { const w = wait.get(key); if (w) w.resolve(p); };
+  window.loadData = key => {
+    if (!wait.has(key)) {
+      let resolve, reject;
+      const pr = new Promise((a, b) => { resolve = a; reject = b; });
+      wait.set(key, { resolve, reject, pr });
+      const el = document.createElement('script');
+      el.src = `data/${key}.js`;
+      el.onerror = () => { wait.delete(key); el.remove(); reject(new Error(`data/${key}.js not found; run build.py`)); };
+      el.onload = () => el.remove();
+      document.head.appendChild(el);
+    }
+    return wait.get(key).pr.then(async p => {
+      if (typeof p !== 'string') return p;
+      const bin = Uint8Array.from(atob(p), c => c.charCodeAt(0));
+      return JSON.parse(await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+    });
+  };
+})();
+</script>
+<script src="data/summary.js"></script>
+<script>
+const D = window.SWEEP;
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const col = N => css('--n' + N);
+const SEQ = [['V201', 'V201 · easy'], ['V202', 'V202 · medium'], ['V203', 'V203 · difficult']];
+const nl = N => N === 2000 ? 'all' : N;
+const fmt = (x, d = 0) => x.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+
+let TW = 'on';
+function panels() {
+  $('panels').innerHTML = SEQ.map(([q, name]) => {
+    const rows = D.v.filter(r => r.sequence === q && r.twins === TW);
+    return `<section class="panel" id="p${q}"><div class="phead"><h2>${name} <span class="tw">· twin merging ${TW}</span></h2><div class="legend">${rows.map(r =>
+      `<span class="key"><i style="border-color:${col(r.N)}"></i>N = ${nl(r.N)} <b>${fmt(r.ate_mm, 1)} mm</b></span>`).join('')}</div></div>
+      <div class="plot" id="plot${q}"></div><p class="cap" id="note${q}" hidden></p></section>`;
+  }).join('');
+  for (const [q] of SEQ) {
+    const rows = D.v.filter(r => r.sequence === q && r.twins === TW);
+    const traces = rows.map(r => ({ x: D.e[q][TW][r.N].t, y: D.e[q][TW][r.N].e, name: 'N = ' + nl(r.N), mode: 'lines', type: 'scatter',
+      line: { color: col(r.N), width: r.N === 0 ? 2.5 : 1.6 }, hovertemplate: '%{y:.1f} mm<extra>N = ' + nl(r.N) + '</extra>' }));
+    // cap the axis so a short final blow-up does not flatten the rest of the curve
+    const all = rows.flatMap(r => D.e[q][TW][r.N].e).sort((a, b) => a - b), top = all[Math.floor(all.length * 0.98)] * 1.2, peak = all[all.length - 1];
+    const capped = peak > top * 1.5;
+    if (capped) { $('note' + q).hidden = false; $('note' + q).textContent = `Axis capped at ${fmt(top)} mm: in the last second before the run stalls, the error of every run rises to about ${fmt(peak / 1000, 1)} m.`; }
+    Plotly.react('plot' + q, traces, {
+      margin: { l: 52, r: 10, t: 8, b: 38 }, paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', showlegend: false,
+      font: { family: css('--body'), color: css('--muted'), size: 11 }, hovermode: 'x unified',
+      hoverlabel: { bgcolor: css('--surface'), bordercolor: css('--line'), font: { color: css('--fg') } },
+      xaxis: { title: { text: 'time (s)', standoff: 6 }, gridcolor: css('--grid'), zeroline: false, linecolor: css('--line') },
+      yaxis: { title: { text: 'position error (mm)', standoff: 4 }, gridcolor: css('--grid'), zeroline: false, rangemode: 'tozero', ...(capped ? { range: [0, top] } : {}) },
+    }, { displayModeBar: false, responsive: true });
+  }
+}
+
+function table() {
+  const H = ['Sequence', 'Twin merging', 'N', 'ATE (mm)', 'Δ ATE', 'Frames covered', '% of sequence', 'Runtime', 'Peak memory', 'Landmarks', 'Associated', 'Merges', 'Splits', 'Twin merges'];
+  let body = '';
+  for (const [q] of SEQ) for (const tw of ['on', 'off']) {
+    const rows = D.v.filter(r => r.sequence === q && r.twins === tw), base = rows.find(r => r.N === 0), best = Math.min(...D.v.filter(r => r.sequence === q).map(r => r.ate_mm));
+    rows.forEach((r, i) => {
+      const d = r.ate_mm - base.ate_mm, rel = k => r.N === 0 ? '' : ` <span class="delta">${r[k] >= base[k] ? '+' : '−'}${fmt(Math.abs(r[k] / base[k] - 1) * 100)}%</span>`;
+      body += `<tr data-run="${r.run}" class="${i === 0 && tw === 'on' ? 'first' : ''}"><td>${i === 0 && tw === 'on' ? q : ''}</td><td>${i === 0 ? tw : ''}</td><td><span class="dot" style="background:${col(r.N)}"></span>${nl(r.N)}</td>
+        <td class="num ${r.ate_mm === best ? 'best' : ''}">${fmt(r.ate_mm, 1)}</td><td class="num delta">${r.N === 0 ? '—' : (d >= 0 ? '+' : '−') + fmt(Math.abs(d), 1)}</td>
+        <td class="num">${fmt(r.frames_covered)}</td><td class="num">${fmt(r.frames_covered / r.frames_total * 100, 1)}%</td><td class="num">${fmt(r.runtime_s)} s</td><td class="num">${fmt(r.peak_mem_gb, 1)} GB</td>
+        <td class="num">${fmt(r.landmarks)}${rel('landmarks')}</td><td class="num">${fmt(r.assoc_meas)}${rel('assoc_meas')}</td>
+        <td class="num">${fmt(r.merges)}</td><td class="num">${fmt(r.splits)}</td><td class="num">${fmt(r.twin_merges)}</td></tr>`;
+    });
+  }
+  $('tbl').innerHTML = `<thead><tr>${H.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody>`;
+}
+
+const FAM = { k150: ['κ = −150', '--n2000'], t75: ['75-bit threshold', '--n3'], t100: ['100-bit threshold', '--n100'], cal: ['Calibrated', '--n20'] };
+const STL = { ok: 'full', stalled: 'stalled', collapsed: 'collapsed', start: 'stuck at start' };
+const sg1 = x => (x > 0 ? '+' : x < 0 ? '−' : '±') + fmt(Math.abs(x), 1);
+const wl = w => '−' + String(Math.abs(w)), mn = x => String(x).replace('-', '−');
+function dwRows(q) {
+  const b = D.v.find(r => r.sequence === q && r.twins === 'off' && r.N === 2000);
+  const base = { ...b, fam: 'k150', w: -2, kappa: -150, exist: -150, slw: 20, pd: 0.6, status: b.frames_covered >= 0.99 * b.frames_total ? 'ok' : 'stalled', insp: true, base: true };
+  const o = ['cal', 'k150', 't75', 't100'];
+  return [base, ...D.w.filter(r => r.sequence === q).sort((x, y) => o.indexOf(x.fam) - o.indexOf(y.fam) || y.w - x.w)];
+}
+function dwPlots() {
+  $('dwKey').innerHTML = Object.values(FAM).map(([n, c]) => `<span class="key"><i style="border-color:${css(c)}"></i>${n}</span>`).join('') +
+    `<span class="key"><span class="mk f"></span>full sequence</span><span class="key"><span class="mk"></span>stalled</span><span class="key"><b style="font-family:var(--mono)">×</b> collapsed or stuck</span>`;
+  $('dwPlots').innerHTML = SEQ.map(([q, name]) => `<section class="panel"><div class="phead"><h2>${name}</h2></div><div class="plot" id="dwp${q}" role="img" aria-label="ATE against descriptor weight on ${q}"></div></section>`).join('');
+  for (const [q] of SEQ) {
+    const rows = dwRows(q), good = rows.filter(r => r.status === 'ok' || r.status === 'stalled'), top = Math.max(...good.map(r => r.ate_mm)) * 1.12;
+    const traces = [];
+    for (const [f, [n, c]] of Object.entries(FAM)) {
+      const rs = rows.filter(r => (r.fam === f || (f === 'k150' && r.base)) && (r.status === 'ok' || r.status === 'stalled')).sort((a, b) => a.w - b.w);
+      const bad = rows.filter(r => r.fam === f && !r.base && (r.status === 'collapsed' || r.status === 'start'));
+      const cc = css(c), hov = r => `${n} · ${wl(r.w)} per bit<br>κ ${mn(r.kappa)} · ${STL[r.status]}<br>ATE ${fmt(r.ate_mm, 1)} mm · ${fmt(r.frames_covered / r.frames_total * 100)}% of sequence`;
+      if (rs.length) traces.push({ type: 'scatter', mode: f === 'cal' ? 'markers' : 'lines+markers', x: rs.map(r => -r.w), y: rs.map(r => r.ate_mm), name: n, text: rs.map(hov), hovertemplate: '%{text}<extra></extra>',
+        line: { color: cc, width: 2 }, marker: { size: f === 'cal' ? 11 : 9, symbol: rs.map(r => (f === 'cal' ? 'diamond' : 'circle') + (r.status === 'ok' ? '' : '-open')), color: cc, line: { color: cc, width: 2 } } });
+      if (bad.length) traces.push({ type: 'scatter', mode: 'markers', x: bad.map(r => -r.w), y: bad.map(() => top), name: n, showlegend: false,
+        text: bad.map(r => `${n} · ${wl(r.w)} per bit<br>κ ${mn(r.kappa)} · ${STL[r.status]}`), hovertemplate: '%{text}<extra></extra>', marker: { symbol: 'x-thin', size: 10, line: { color: cc, width: 2 } } });
+    }
+    Plotly.react('dwp' + q, traces, {
+      margin: { l: 48, r: 10, t: 8, b: 40 }, paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', showlegend: false,
+      font: { family: css('--body'), color: css('--muted'), size: 11 }, hovermode: 'closest',
+      hoverlabel: { bgcolor: css('--surface'), bordercolor: css('--line'), font: { color: css('--fg') } },
+      xaxis: { type: 'log', autorange: 'reversed', title: { text: 'per-bit weight (−)', standoff: 6 }, tickvals: [2, 1, 0.5, 0.25, 0.12, 0.059], ticktext: ['−2', '−1', '−0.5', '−0.25', '−0.12', '−0.059'], gridcolor: css('--grid'), zeroline: false },
+      yaxis: { title: { text: 'ATE (mm)', standoff: 4 }, gridcolor: css('--grid'), zeroline: false, rangemode: 'tozero', range: [0, top * 1.06] },
+    }, { displayModeBar: false, responsive: true });
+  }
+}
+function dwTable() {
+  const H = ['Sequence', 'Set', 'Per bit', 'κ = existence', 'scaleLogWeight', 'Status', 'ATE (mm)', 'Δ ATE', '% of sequence', 'Landmarks', 'Associated', 'Merges', 'Splits', 'Runtime'];
+  let body = '';
+  for (const [q] of SEQ) {
+    const rows = dwRows(q), base = rows[0], best = Math.min(...rows.filter(r => r.status === 'ok').map(r => r.ate_mm));
+    rows.forEach((r, i) => {
+      const okA = r.status === 'ok' || r.status === 'stalled', d = r.ate_mm - base.ate_mm;
+      body += `<tr data-run="${r.run}" ${r.insp ? 'data-insp' : ''} class="${i === 0 ? 'first' : ''}"><td>${i === 0 ? q : ''}</td><td><span class="dot" style="background:${css(FAM[r.fam][1])}"></span>${r.base ? 'baseline' : FAM[r.fam][0]}</td>
+        <td class="num">${wl(r.w)}</td><td class="num">${r.kappa === r.exist ? mn(r.kappa) : `${mn(r.kappa)} / ${mn(r.exist)}`}</td><td class="num">${r.slw}</td>
+        <td><span class="st ${okA ? '' : 'bad'}">${STL[r.status]}</span></td>
+        <td class="num ${r.ate_mm === best && r.status === 'ok' ? 'best' : ''}">${okA ? fmt(r.ate_mm, 1) : '—'}</td><td class="num delta">${r.base || !okA ? '—' : sg1(d)}</td>
+        <td class="num">${fmt(r.frames_covered / r.frames_total * 100, 1)}%</td><td class="num">${fmt(r.landmarks)}</td><td class="num">${fmt(r.assoc_meas)}</td>
+        <td class="num">${fmt(r.merges)}</td><td class="num">${fmt(r.splits)}</td><td class="num">${fmt(r.runtime_s)} s</td></tr>`;
+    });
+  }
+  $('dwtbl').innerHTML = `<thead><tr>${H.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody>`;
+}
+function cvTable() {
+  const H = ['Sequence', 'Variant', 'Status', 'ATE (mm)', 'Δ ATE', '% of sequence', 'Landmarks', 'Associated', 'Duplicate pairs', 'Merges accepted / tried', 'Runtime'];
+  let body = '';
+  for (const [q] of SEQ) {
+    const rows = D.c.filter(r => r.sequence === q).sort((a, b) => (b.arm === 'cal') - (a.arm === 'cal')), base = rows[0];
+    rows.forEach((r, i) => {
+      const okA = r.status === 'ok' || r.status === 'stalled';
+      body += `<tr data-run="${r.run}" ${r.insp ? 'data-insp' : ''} class="${i === 0 ? 'first' : ''}"><td>${i === 0 ? q : ''}</td><td>${r.label}</td>
+        <td><span class="st ${okA ? '' : 'bad'}">${STL[r.status]}</span></td><td class="num">${okA ? fmt(r.ate_mm, 1) : '—'}</td>
+        <td class="num delta">${r.arm === 'cal' || !okA ? '—' : sg1(r.ate_mm - base.ate_mm)}</td><td class="num">${fmt(r.frames_covered / r.frames_total * 100, 1)}%</td>
+        <td class="num">${fmt(r.landmarks)}</td><td class="num">${fmt(r.assoc_meas)}</td><td class="num">${fmt(r.dup)}</td>
+        <td class="num">${r.mhTried ? `${fmt(r.mhAcc)} / ${fmt(r.mhTried)}` : '—'}</td><td class="num">${fmt(r.runtime_s)} s</td></tr>`;
+    });
+  }
+  $('cvtbl').innerHTML = `<thead><tr>${H.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody>`;
+}
+function render() { panels(); table(); dwPlots(); dwTable(); cvTable(); }
+for (const [id, v] of [['twOn', 'on'], ['twOff', 'off']]) $(id).addEventListener('click', () => {
+  TW = v; $('twOn').setAttribute('aria-pressed', v === 'on'); $('twOff').setAttribute('aria-pressed', v === 'off'); panels(); });
+render();
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+new MutationObserver(render).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+</script>
+<script>
+(function (SW) {
+const W = [...SW.w, ...SW.c.filter(r => r.arm !== 'cal').map(r => ({ ...r, fam: 'var' }))];
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const nl = N => N === 2000 ? 'all' : N;
+let D = null, cam3d = null;
+// per-run derived data, rebuilt on load
+let lnMax, lnLog, lmHover, hover, byKf, detsByLm, N, lmFrames, LU, DU;
+const st = { lm: true, mode: 'off', k: 0, j: 200, seq: 'V201', tw: 'on', n: 0, arm: '' };
+try { Object.assign(st, JSON.parse(localStorage.getItem('sweepInsp') || '{}')); } catch (e) {}
+const save = () => { try { localStorage.setItem('sweepInsp', JSON.stringify(st)); } catch (e) {} };
+
+// ---- run picker ----
+const armRun = (q, arm) => `full300_${q}_ks15np10ntdx2000${arm}_s1`;
+const runOf = (q, tw, n) => (st.arm && tw === 'off' && n === 2000 && W.find(r => r.run === armRun(q, st.arm) && r.insp)) || SW.v.find(r => r.sequence === q && r.twins === tw && r.N === n);
+const mn = x => String(x).replace('-', '−');
+const FL = { k150: 'κ −150', t75: '75-bit', t100: '100-bit', cal: 'calibrated' };
+const armLabel = r => r.fam === 'var' ? r.label : r.fam === 'cal' ? 'calibrated set' : `${'−' + Math.abs(r.w)} per bit · ${FL[r.fam]}${r.fam === 'k150' ? '' : ` (κ ${mn(r.kappa)})`}`;
+function picker() {
+  const seg = (id, vals, cur, lab) => { $(id).innerHTML = vals.map(v => `<button data-v="${v}" aria-pressed="${v === cur}">${lab(v)}</button>`).join(''); };
+  seg('iSeq', ['V201', 'V202', 'V203'], st.seq, v => v);
+  seg('iTw', ['on', 'off'], st.tw, v => v);
+  const ns = SW.v.filter(r => r.sequence === st.seq && r.twins === st.tw).map(r => r.N);
+  if (!ns.includes(st.n)) st.n = ns[0];
+  seg('iN', ns, st.n, nl);
+  const arms = st.tw === 'off' && st.n === 2000 ? W.filter(r => r.sequence === st.seq) : [];
+  $('lArm').hidden = !arms.length;
+  if (!arms.some(r => r.insp && r.run === armRun(st.seq, st.arm))) st.arm = '';
+  $('iArm').innerHTML = `<option value="">−2 per bit · κ −150 (baseline)</option>` + arms.map(r => { const a = r.run.split('ntdx2000')[1].slice(0, -3);
+    return `<option value="${a}" ${r.insp ? '' : 'disabled'} ${a === st.arm ? 'selected' : ''}>${armLabel(r)}${r.insp ? '' : ' — no map'}</option>`; }).join('');
+  const cur = runOf(st.seq, st.tw, st.n).run;
+  document.querySelectorAll('#tbl tbody tr, #dwtbl tbody tr, #cvtbl tbody tr').forEach(tr => tr.classList.toggle('cur', tr.dataset.run === cur));
+}
+for (const [id, key, conv] of [['iSeq', 'seq', String], ['iTw', 'tw', String], ['iN', 'n', Number]])
+  $(id).addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; st[key] = conv(b.dataset.v); picker(); load(); });
+$('iArm').addEventListener('change', e => { st.arm = e.target.value; picker(); load(); });
+$('dwtbl').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-insp]'); if (!tr) return;
+  const r = W.find(r => r.run === tr.dataset.run) || SW.v.find(r => r.run === tr.dataset.run);
+  Object.assign(st, { seq: r.sequence, tw: 'off', n: 2000, arm: r.fam ? r.run.split('ntdx2000')[1].slice(0, -3) : '' }); picker(); load();
+  $('insp').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+$('cvtbl').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-insp]'); if (!tr) return;
+  const r = W.find(r => r.run === tr.dataset.run) || SW.v.find(r => r.run === tr.dataset.run);
+  Object.assign(st, { seq: r.sequence, tw: 'off', n: 2000, arm: r.fam ? r.run.split('ntdx2000')[1].slice(0, -3) : '' }); picker(); load();
+  $('insp').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+$('tbl').addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-run]'); if (!tr) return;
+  const r = SW.v.find(r => r.run === tr.dataset.run);
+  Object.assign(st, { seq: r.sequence, tw: r.twins, n: r.N, arm: '' }); picker(); load();
+  $('insp').scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+
+const cache = new Map();
+async function fetchRun(name) {
+  if (cache.has(name)) return cache.get(name);
+  const p = loadData(`runs/${name}`);
+  cache.set(name, p);
+  if (cache.size > 4) cache.delete(cache.keys().next().value);
+  p.catch(() => cache.delete(name));
+  return p;
+}
+let loadSeq = 0;
+async function load() {
+  save();
+  const row = runOf(st.seq, st.tw, st.n), my = ++loadSeq;
+  $('iLoad').textContent = `loading ${row.run}…`;
+  let d;
+  try { d = await fetchRun(row.run); } catch (e) { if (my === loadSeq) $('iLoad').textContent = `could not load ${row.run} (${e.message})`; return; }
+  if (my !== loadSeq) return;
+  D = d; prep(); sel.length = 0; slotOf.clear(); selTotal = 0;
+  $('iLoad').textContent = row.run;
+  syncControls(); render(); cands();
+}
+
+// ---- descriptors as packed 32-bit words for the candidate scans ----
+const hexU = (arr) => { const u = new Uint32Array(arr.length * 8); arr.forEach((h, i) => { for (let w = 0; w < 8; w++) u[i * 8 + w] = parseInt(h.substr(w * 8, 8), 16) >>> 0; }); return u; };
+const pc = x => { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24; };
+const hamU = (A, a, B, b) => { let d = 0; for (let w = 0; w < 8; w++) d += pc(A[a * 8 + w] ^ B[b * 8 + w]); return d; };
+
+function prep() {
+  lnMax = Math.max(...D.ln); lnLog = D.ln.map(n => Math.log10(Math.max(n, 1)));
+  lmHover = D.ln.map((n, l) => `landmark #${D.lid[l]}<br>${n} detections`);
+  hover = D.t.map((t, i) => `t ${t.toFixed(1)} s<br>error ${D.err[i].toFixed(1)} mm`);
+  byKf = D.kf.map(() => []); D.mk.forEach((k, i) => byKf[k].push(D.ml[i]));
+  detsByLm = D.lx.map(() => []); D.ml.forEach((l, i) => detsByLm[l].push(i));
+  lmFrames = detsByLm.map(ds => new Set(ds.map(i => D.mk[i])));
+  LU = hexU(D.ld); DU = hexU(D.dd);
+  N = D.nframes - 1;
+  for (const id of ['kR', 'kN', 'jR', 'jN']) $(id).max = N;
+  st.k = Math.max(0, Math.min(N, st.k || 0)); st.j = Math.max(0, Math.min(N, st.j || 0));
+  const R = runOf(st.seq, st.tw, st.n);
+  $('stats').innerHTML = [
+    ['Run', `${st.seq} · twins ${st.tw} · N = ${nl(st.n)}${R.fam ? ' · ' + armLabel(R) : ''}`], ['ATE RMSE', D.rmse.toFixed(1) + ' mm'], ['Max', D.max.toFixed(1) + ' mm'],
+    ['Landmarks', D.lx.length.toLocaleString()], ['Keyposes', D.kf.length.toLocaleString()], ['Measurements', D.ml.length.toLocaleString()],
+    ['Merges / splits', `${R.merges.toLocaleString()} / ${R.splits.toLocaleString()}`]
+  ].map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('');
+  $('nLm').textContent = D.lx.length.toLocaleString();
+  $('maxE').textContent = Math.round(D.max);
+  $('lnMax').textContent = lnMax;
+}
+
+// ---- 3D view and measurement layers ----
+function nearestKf(f) {
+  let lo = 0, hi = D.kf.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (D.kf[m] < f) lo = m + 1; else hi = m; }
+  return lo > 0 && Math.abs(D.kf[lo - 1] - f) <= Math.abs(D.kf[lo] - f) ? lo - 1 : lo;
+}
+function selectedKfs() {
+  if (st.mode === 'all') return D.kf.map((_, i) => i);
+  if (st.mode === 'one') return [nearestKf(st.k)];
+  if (st.mode === 'range') { const a = Math.min(st.k, st.j), b = Math.max(st.k, st.j); return D.kf.map((f, i) => f >= a && f <= b ? i : -1).filter(i => i >= 0); }
+  return [];
+}
+function measTraces() {
+  const kfs = selectedKfs(), M = { x: [], y: [], z: [] }, K = { x: [], y: [], z: [], text: [] };
+  let n = 0;
+  for (const k of kfs) {
+    for (const l of byKf[k]) { M.x.push(D.cx[k], D.lx[l], null); M.y.push(D.cy[k], D.ly[l], null); M.z.push(D.cz[k], D.lz[l], null); n++; }
+    if (st.mode !== 'all') { K.x.push(D.cx[k]); K.y.push(D.cy[k]); K.z.push(D.cz[k]); K.text.push(`keypose at frame ${D.kf[k]}<br>${byKf[k].length} measurements`); }
+  }
+  const s = $('status');
+  if (st.mode === 'off') s.textContent = '';
+  else if (st.mode === 'all') s.textContent = `${kfs.length} keyposes · ${n.toLocaleString()} measurements`;
+  else if (st.mode === 'one') s.textContent = `nearest keypose to frame ${st.k}: frame ${D.kf[kfs[0]]} · ${n.toLocaleString()} measurements`;
+  else s.textContent = `frames ${Math.min(st.k, st.j)}–${Math.max(st.k, st.j)} · ${kfs.length} keyposes · ${n.toLocaleString()} measurements`;
+  return { M, K };
+}
+function syncControls() {
+  document.querySelectorAll('#mSeg button').forEach(b => b.setAttribute('aria-pressed', b.dataset.m === st.mode));
+  $('rowK').hidden = !(st.mode === 'one' || st.mode === 'range');
+  $('jR').hidden = $('labJ').hidden = $('fill').hidden = st.mode !== 'range';
+  $('kR').value = $('kN').value = st.k; $('jR').value = $('jN').value = st.j;
+  updateFill();
+  $('tLm').checked = st.lm;
+}
+function updateFill() {
+  if (!D) return;
+  const a = Math.min(st.k, st.j) / N * 100, b = Math.max(st.k, st.j) / N * 100;
+  $('fill').style.left = a + '%'; $('fill').style.width = (b - a) + '%';
+}
+// both thumbs share one bar: the one nearer the pointer goes on top so either can be grabbed when they overlap
+$('dual').addEventListener('pointermove', e => {
+  if (st.mode !== 'range' || e.buttons || !D) return;
+  const r = $('dual').getBoundingClientRect(), v = (e.clientX - r.left - 8) / (r.width - 16) * N;
+  const kTop = Math.abs(v - st.k) < Math.abs(v - st.j);
+  $('kR').style.zIndex = kTop ? 2 : 1; $('jR').style.zIndex = kTop ? 1 : 2;
+});
+function updateMeas() {
+  if (!D) return;
+  updateFill();
+  const { M, K } = measTraces();
+  const all = st.mode === 'all';
+  Plotly.restyle('plot3d', { x: [M.x, K.x], y: [M.y, K.y], z: [M.z, K.z], text: [null, K.text], visible: [st.mode !== 'off', st.mode === 'one' || st.mode === 'range'],
+    'line.color': [css(all ? '--meas' : '--measSel')] }, [0, 4]);
+  save();
+}
+function render() {
+  if (!D) return;
+  const ramp = css('--ramp').split(',').map(s => s.trim()), lr = css('--lmramp').split(',').map(s => s.trim());
+  $('grad').style.background = `linear-gradient(90deg, ${ramp.join(',')})`;
+  $('lmgrad').style.background = `linear-gradient(90deg, ${lr.join(',')})`;
+  const fg = css('--fg'), muted = css('--muted'), line = css('--line'), surf = css('--surface'), gt = css('--gt');
+  const font = { family: css('--body'), color: muted, size: 11 };
+  const axis = (t, r) => ({ title: { text: t, font: { color: muted } }, range: r, gridcolor: line, zerolinecolor: line, showbackground: false, color: muted, tickfont: { family: css('--mono'), size: 10 } });
+  const { M, K } = measTraces();
+  Plotly.react('plot3d', [
+    { type: 'scatter3d', mode: 'lines', x: M.x, y: M.y, z: M.z, name: 'Measurements', hoverinfo: 'skip', visible: st.mode !== 'off', line: { color: css(st.mode === 'all' ? '--meas' : '--measSel'), width: 1 } },
+    { type: 'scatter3d', mode: 'markers', x: D.lx, y: D.ly, z: D.lz, name: 'Landmarks', text: lmHover, hovertemplate: '%{text}<extra></extra>', visible: st.lm,
+      marker: { size: 2, color: lnLog, colorscale: lr.map((c, i) => [i / (lr.length - 1), c]), cmin: 0, cmax: Math.log10(lnMax), line: { width: 0 } } },
+    { type: 'scatter3d', mode: 'lines', x: D.gx, y: D.gy, z: D.gz, name: 'Ground truth', hoverinfo: 'skip', line: { color: gt, width: 2 } },
+    { type: 'scatter3d', mode: 'lines', x: D.ex, y: D.ey, z: D.ez, name: 'Estimate', text: hover, hovertemplate: '%{text}<extra></extra>',
+      line: { width: 5, color: D.err, colorscale: ramp.map((c, i) => [i / (ramp.length - 1), c]), cmin: 0, cmax: D.max,
+        colorbar: { title: { text: 'error (mm)', font: { color: muted, size: 11 } }, thickness: 10, len: 0.6, outlinewidth: 0, tickfont: { color: muted, family: css('--mono'), size: 10 } } } },
+    { type: 'scatter3d', mode: 'markers', x: K.x, y: K.y, z: K.z, text: K.text, name: 'Selected keyposes', hovertemplate: '%{text}<extra></extra>', visible: st.mode === 'one' || st.mode === 'range',
+      marker: { size: 4, color: css('--kfSel'), line: { width: 0 } } },
+    ...selTraces3d()
+  ], {
+    paper_bgcolor: surf, font, showlegend: false, margin: { l: 0, r: 0, t: 0, b: 0 }, uirevision: D.seq,
+    hoverlabel: { bgcolor: surf, bordercolor: line, font: { color: fg, family: css('--mono'), size: 12 } },
+    scene: { xaxis: axis('x (m)', D.rng[0]), yaxis: axis('y (m)', D.rng[1]), zaxis: axis('z (m)', D.rng[2]), aspectmode: 'manual', aspectratio: D.asp, camera: cam3d || { eye: { x: 1.3, y: -1.5, z: 0.9 } } }
+  }, { responsive: true, displaylogo: false });
+  renderInspector();
+  markCands();
+}
+
+// ---- merge candidates ----
+let miss = [], bad = [];
+function cands() {
+  if (!D) return;
+  const dmax = Math.max(0.01, (+$('cDist').value || 10) / 100), bmax = +$('cBits').value || 0, sep = $('cSep').checked;
+  // spatial hash with cell = search radius
+  const cell = new Map(), key = (a, b, c) => a + ',' + b + ',' + c, n = D.lx.length;
+  for (let l = 0; l < n; l++) {
+    const k = key(Math.floor(D.lx[l] / dmax), Math.floor(D.ly[l] / dmax), Math.floor(D.lz[l] / dmax));
+    if (!cell.has(k)) cell.set(k, []); cell.get(k).push(l);
+  }
+  miss = [];
+  for (let a = 0; a < n; a++) {
+    const cx = Math.floor(D.lx[a] / dmax), cy = Math.floor(D.ly[a] / dmax), cz = Math.floor(D.lz[a] / dmax);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) {
+      for (const b of cell.get(key(cx + i, cy + j, cz + k)) || []) {
+        if (b <= a) continue;
+        const d = Math.hypot(D.lx[a] - D.lx[b], D.ly[a] - D.ly[b], D.lz[a] - D.lz[b]);
+        if (d > dmax) continue;
+        const bits = hamU(LU, a, LU, b);
+        if (bits > bmax) continue;
+        let both = 0; const [s, t] = lmFrames[a].size < lmFrames[b].size ? [lmFrames[a], lmFrames[b]] : [lmFrames[b], lmFrames[a]];
+        for (const f of s) both += t.has(f);
+        if (sep && both) continue;
+        miss.push({ a, b, d, bits, both });
+      }
+    }
+  }
+  miss.sort((x, y) => x.bits - y.bits || x.d - y.d);
+  const MAXR = 200;
+  $('missBox').innerHTML = `<table class="ct"><thead><tr><th>Pair</th><th>Bits</th><th>Dist.</th><th title="detections of each">Dets</th><th title="keyposes detecting both">Both</th><th title="birth frame of each">Born</th></tr></thead><tbody>${
+    miss.slice(0, MAXR).map((p, i) => `<tr data-i="${i}"><td>#${D.lid[p.a]} · #${D.lid[p.b]}</td><td>${p.bits}</td><td>${(p.d * 100).toFixed(1)} cm</td><td>${D.ln[p.a]} / ${D.ln[p.b]}</td><td>${p.both}</td><td>${D.lb[p.a]} / ${D.lb[p.b]}</td></tr>`).join('')
+  }</tbody></table>`;
+  $('missCap').textContent = `${miss.length.toLocaleString()} landmark pairs within ${(dmax * 100).toFixed(0)} cm whose landmark descriptors differ by at most ${bmax} bits${miss.length > MAXR ? `; the ${MAXR} closest in descriptor are listed` : ''}. Dets: detections of each; Both: keyposes detecting both; Born: birth frame of each. Pairs detected in the same frame can still be distinct points, or twins (one point at two octaves); pairs never seen together are the likeliest duplicates from a revisit.`;
+  const minDet = Math.max(2, +$('bMin').value || 3), by = $('bSort').value;
+  bad = [];
+  for (let l = 0; l < D.lx.length; l++) {
+    const ds = detsByLm[l]; if (ds.length < minDet) continue;
+    const hd = ds.map(i => hamU(DU, i, LU, l)).sort((x, y) => x - y), er = ds.map(i => D.de[i]).sort((x, y) => x - y);
+    bad.push({ l, n: ds.length, dmax: hd[hd.length - 1], dmed: hd[hd.length >> 1], emax: er[er.length - 1], emed: er[er.length >> 1] });
+  }
+  bad.sort((x, y) => y[by] - x[by]);
+  $('badBox').innerHTML = `<table class="ct"><thead><tr><th>Landmark</th><th>Dets</th><th>Bits max</th><th>Bits med</th><th>Err max</th><th>Err med</th></tr></thead><tbody>${
+    bad.slice(0, MAXR).map((b, i) => `<tr data-i="${i}"><td>#${D.lid[b.l]}</td><td>${b.n}</td><td>${b.dmax}</td><td>${b.dmed}</td><td>${b.emax.toFixed(1)} px</td><td>${b.emed.toFixed(1)} px</td></tr>`).join('')
+  }</tbody></table>`;
+  $('badCap').textContent = `${bad.length.toLocaleString()} landmarks with at least ${minDet} associated detections, worst ${Math.min(MAXR, bad.length)} listed. Bits: Hamming distance between each detection's left descriptor and the landmark's descriptor. Reprojection error: pixels between each detection and the landmark projected into that keypose, as dumped by the run. A landmark that merged two different points tends to show both a long descriptor tail and large reprojection errors.`;
+  markCands();
+}
+function markCands() {
+  const s = new Set(sel);
+  document.querySelectorAll('#missBox tbody tr').forEach(tr => { const p = miss[+tr.dataset.i]; tr.classList.toggle('on', s.has(p.a) && s.has(p.b)); });
+  document.querySelectorAll('#badBox tbody tr').forEach(tr => tr.classList.toggle('on', s.has(bad[+tr.dataset.i].l)));
+}
+$('missBox').addEventListener('click', e => { const tr = e.target.closest('tr[data-i]'); if (!tr) return; const p = miss[+tr.dataset.i]; setSel([p.a, p.b]); $('inspect').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
+$('badBox').addEventListener('click', e => { const tr = e.target.closest('tr[data-i]'); if (!tr) return; setSel([bad[+tr.dataset.i].l]); $('inspect').scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
+for (const id of ['cDist', 'cBits', 'cSep', 'bMin', 'bSort']) $(id).addEventListener('change', cands);
+
+// ---- landmark selection and inspection ----
+const SEL_MAX = 8, PAGE = 12, CROP = 150, UNIT = 'detections';
+const sel = [], slotOf = new Map();
+let selTotal = 0, galShown = PAGE;
+const POP = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+const ham = (a, b) => { let d = 0; for (let i = 0; i < 64; i++) d += POP[parseInt(a[i], 16) ^ parseInt(b[i], 16)]; return d; };
+const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };
+const cats = () => css('--cat').split(',').map(s => s.trim());
+const col = l => cats()[slotOf.get(l)];
+function setSel(list, total) {
+  sel.length = 0; slotOf.clear();
+  list.slice(0, SEL_MAX).forEach((l, s) => { sel.push(l); slotOf.set(l, s); });
+  selTotal = total ?? sel.length; galShown = PAGE; render();
+}
+function toggleSel(l) {
+  const i = sel.indexOf(l);
+  if (i >= 0) { sel.splice(i, 1); slotOf.delete(l); }
+  else {
+    if (sel.length >= SEL_MAX) slotOf.delete(sel.shift());
+    const used = new Set(slotOf.values()); let s = 0; while (used.has(s)) s++;
+    sel.push(l); slotOf.set(l, s);
+  }
+  selTotal = sel.length; galShown = PAGE; render();
+}
+function selTraces3d() {
+  const tr = [];
+  for (const l of sel) {
+    const R = { x: [], y: [], z: [] };
+    for (const i of detsByLm[l]) { const k = D.mk[i]; R.x.push(D.cx[k], D.lx[l], null); R.y.push(D.cy[k], D.ly[l], null); R.z.push(D.cz[k], D.lz[l], null); }
+    tr.push({ type: 'scatter3d', mode: 'lines', x: R.x, y: R.y, z: R.z, hoverinfo: 'skip', line: { color: col(l), width: 2 } });
+  }
+  tr.push({ type: 'scatter3d', mode: 'markers', x: sel.map(l => D.lx[l]), y: sel.map(l => D.ly[l]), z: sel.map(l => D.lz[l]), customdata: sel,
+    text: sel.map(l => `landmark #${D.lid[l]}<br>${D.ln[l]} ${UNIT}<br>click to deselect`), hovertemplate: '%{text}<extra></extra>',
+    marker: { size: 7, color: sel.map(col), line: { width: 1, color: css('--fg') } } });
+  return tr;
+}
+function drawBits(cv, hex) {
+  const g = cv.getContext('2d'), on = css('--bit'), off = css('--bit0');
+  for (let i = 0; i < 256; i++) { g.fillStyle = (parseInt(hex[i >> 2], 16) >> (3 - (i & 3))) & 1 ? on : off; g.fillRect(i & 15, i >> 4, 1, 1); }
+}
+function renderInspector() {
+  $('inspect').hidden = !sel.length;
+  $('selStatus').textContent = !sel.length ? 'No landmarks selected.' : `${sel.length} landmark${sel.length > 1 ? 's' : ''} selected.`;
+  if (!sel.length) return;
+  $('lmcards').innerHTML = sel.map(l => {
+    const ds = detsByLm[l], oc = ds.map(i => D.do[i]), hd = ds.map(i => ham(D.dd[i], D.ld[l])), er = ds.map(i => D.de[i]);
+    return `<div class="lmcard"><h3><span class="dot" style="background:${col(l)}"></span>Landmark #${D.lid[l]}</h3>
+      <canvas class="bits" width="16" height="16" data-l="${l}" title="landmark ORB descriptor, 256 bits (16 × 16)"></canvas><dl>
+      <dt>${UNIT}</dt><dd>${D.ln[l]}</dd>
+      <dt>drawn</dt><dd>${ds.length} in ${new Set(ds.map(i => D.mk[i])).size} frames</dd>
+      <dt>octaves</dt><dd>${ds.length ? Math.min(...oc) + '–' + Math.max(...oc) + ' (med ' + median(oc) + ')' : '—'}</dd>
+      <dt>scale range</dt><dd>${D.lmin[l]}–${D.lmax[l]} m</dd>
+      <dt>desc. distance</dt><dd>${ds.length ? 'med ' + median(hd) + ', max ' + Math.max(...hd) : '—'} bits</dd>
+      <dt>reproj. error</dt><dd>${ds.length ? 'med ' + median(er).toFixed(1) + ', max ' + Math.max(...er).toFixed(1) : '—'} px</dd>
+      <dt>born</dt><dd>frame ${D.lb[l]}</dd>
+      <dt>xyz</dt><dd>${D.lx[l].toFixed(2)}, ${D.ly[l].toFixed(2)}, ${D.lz[l].toFixed(2)}</dd></dl></div>`;
+  }).join('');
+  document.querySelectorAll('canvas.bits').forEach(cv => drawBits(cv, D.ld[+cv.dataset.l]));
+  // pairs: descriptor distance, 3D distance, frames where both are detected and how far apart they are there
+  const byFrame = l => { const m = new Map(); for (const i of detsByLm[l]) { const k = D.mk[i]; if (!m.has(k)) m.set(k, []); m.get(k).push(i); } return m; };
+  const F = new Map(sel.map(l => [l, byFrame(l)]));
+  const T = D.twin, rows = [];
+  for (let a = 0; a < sel.length; a++) for (let b = a + 1; b < sel.length; b++) {
+    const la = sel[a], lb = sel[b], fa = F.get(la), fb = F.get(lb);
+    let shared = 0, minGap = Infinity, close = 0, pass = 0, minLR = Infinity, sameOct = 0;
+    for (const [k, ia] of fa) {
+      if (!fb.has(k)) continue;
+      shared++;
+      let g = Infinity, c = false, p = false;
+      for (const i of ia) for (const j of fb.get(k)) {
+        g = Math.min(g, Math.hypot(D.du[i] - D.du[j], D.dv[i] - D.dv[j]));
+        if (!T) continue;
+        // mergeTwins test: different octaves, stereo points within T.px, left+right descriptor distance within the octave-gap threshold
+        if (Math.hypot(D.du[i] - D.du[j], D.dr[i] - D.dr[j], D.dv[i] - D.dv[j]) > T.px) continue;
+        const dO = Math.abs(D.do[i] - D.do[j]);
+        if (dO === 0) { sameOct++; continue; }
+        c = true;
+        const bits = ham(D.dd[i], D.dd[j]) + ham(D.dd2[i], D.dd2[j]);
+        minLR = Math.min(minLR, bits);
+        if (bits <= T.bits[Math.min(dO, 3) - 1]) p = true;
+      }
+      minGap = Math.min(minGap, g); close += c; pass += p;
+    }
+    const d3 = Math.hypot(D.lx[la] - D.lx[lb], D.ly[la] - D.ly[lb], D.lz[la] - D.lz[lb]) * 100;
+    let verdict = '—', span = '—';
+    if (T) {
+      // the smaller landmark moves; its detections that do not land on a same-octave detection of the larger one must all be inside the DA range
+      const [src, dst] = D.ln[la] <= D.ln[lb] ? [la, lb] : [lb, la], fd = F.get(dst);
+      const free = detsByLm[src].filter(i => !(fd.get(D.mk[i]) || []).some(j => D.do[j] === D.do[i])).map(i => D.kf[D.mk[i]]);
+      const sp = free.length ? Math.max(...free) - Math.min(...free) + 1 : 0;
+      span = `${sp} frames`;
+      verdict = !pass ? (close ? `no: closest twin L+R distance ${minLR} bits is over the limit` : sameOct ? 'no: only same-octave detections within 3 px' : 'no: never within 3 px in one frame')
+        : sp < T.win ? `yes, p = ${T.prob} whenever one of these frames is drawn` : `blocked now: #${D.lid[src]}'s detections span ${sp} frames, more than the DA range`;
+    }
+    rows.push(`<tr><td><span class="dot" style="background:${col(la)}"></span> #${D.lid[la]} · <span class="dot" style="background:${col(lb)}"></span> #${D.lid[lb]}</td>
+      <td>${ham(D.ld[la], D.ld[lb])}</td><td>${d3.toFixed(1)} cm</td><td>${fa.size} / ${fb.size}</td><td>${shared}</td><td>${shared ? minGap.toFixed(1) + ' px' : '—'}</td>
+      ${T ? `<td>${pass} / ${close}</td><td>${isFinite(minLR) ? minLR : '—'}</td><td>${span}</td><td class="verdict">${verdict}</td>` : ''}</tr>`);
+  }
+  $('pairsWrap').innerHTML = rows.length ? `<table class="pairs"><thead><tr><th>Pair</th><th>Landmark descriptors (bits)</th><th>3D distance</th><th>Frames each</th><th>Frames with both</th><th>Closest pixel gap</th>${T ? '<th>Twin test pass / twins</th><th>Min twin L+R (bits)</th><th>Smaller one\'s span</th><th>mergeTwins</th>' : ''}</tr></thead><tbody>${rows.join('')}</tbody></table>` : '';
+  const win = T ? (T.win > 20000 ? 'the whole run' : `${T.win} frames`) : '';
+  $('pairsCap').innerHTML = !rows.length ? '' : T
+    ? `mergeTwins merges two landmarks when, in a keypose drawn from the DA range, a detection of each is at a different octave, within ${T.px} px in (uL, uR, v), and their left + right descriptors differ by at most ${T.bits.join(' / ')} bits for an octave gap of 1 / 2 / 3+. It does so with probability ${T.prob}, but only if every detection of the smaller landmark that does not coincide with a same-octave detection of the larger one is inside the DA range (2 × numPosesToOptimize + N × keypose_skip; here at least ${win}). Twins: frames with such a different-octave pair within ${T.px} px; pass: those whose descriptors are also within the limit. The span and verdict use the final associations.${D.mergeLM ? ' mergeLM, which merges pairs between which the sampler switched a measurement, is also on but cannot be evaluated from this dump.' : ''}`
+    : `Twin merging is off in this run.${D.mergeLM ? ' mergeLM, which merges pairs between which the sampler switched a measurement, is on but cannot be evaluated from this dump.' : ''}`;
+  const prs = [];
+  for (let a = 0; a < sel.length; a++) for (let b = a + 1; b < sel.length; b++) prs.push(`${D.lid[sel[a]]}:${D.lid[sel[b]]}`);
+  $('mtCmd').innerHTML = prs.length ? `Merge test, from <code>experiments/</code>: rebuilds this run's dumped hypothesis, optimizes it and computes its weight, then for each pair, in both directions, moves every detection of one landmark to the other (same-octave clashes become clutter), optimizes again and reports the new weight with each term's change. Takes about 45 s per run plus a few seconds per pair. <code class="cmd">ros2 run hglmbslam merge_test -c ${D.run}.yaml -p ${prs.join(',')}</code>` : '';
+  renderGallery(F);
+}
+// keyframe images: data/img/<seq>/c<frame / 600>.js, a map from frame to a JPEG data URI, fetched on demand
+const chunks = new Map();
+function frameURL(k) {
+  const f = D.kf[k], key = `${D.seq}/c${Math.floor(f / 600)}`;
+  if (!chunks.has(key)) {
+    const p = loadData(`img/${key}`);
+    p.catch(() => chunks.delete(key)); chunks.set(key, p);
+  }
+  return chunks.get(key).then(m => m[f]);
+}
+function renderGallery(F) {
+  const frames = new Map();
+  for (const l of sel) for (const [k, is] of F.get(l)) { if (!frames.has(k)) frames.set(k, []); frames.get(k).push(...is.map(i => [l, i])); }
+  const ks = [...frames.keys()].sort((a, b) => a - b);
+  $('galCap').textContent = `${ks.length} keyposes detect the selection. Each crop is a 150 × 150 px window of the rectified left image around the detections; circles mark each detection, colored by landmark, radius growing with octave (1.2^octave). Desc: Hamming bits between the detection's descriptor and its landmark's descriptor, and to the closest other selected landmark; err: reprojection error. Click a frame to enlarge it.`;
+  const g = $('gallery'); g.innerHTML = '';
+  for (const k of ks.slice(0, galShown)) {
+    const ds = frames.get(k), fig = document.createElement('figure');
+    // one 150 x 150 px crop per group of detections less than 60 px apart
+    const groups = [];
+    for (const d of ds) {
+      const [, i] = d, g0 = groups.find(g => Math.hypot(g.x - D.du[i], g.y - D.dv[i]) < 60);
+      if (g0) g0.ds.push(d); else groups.push({ x: D.du[i], y: D.dv[i], ds: [d] });
+    }
+    const crops = document.createElement('div'); crops.className = 'crops';
+    const cvs = groups.map(() => {
+      const cv = document.createElement('canvas'); cv.width = CROP; cv.height = CROP;
+      cv.addEventListener('click', () => fig.classList.toggle('wide'));
+      crops.append(cv); return cv;
+    });
+    const cap = document.createElement('figcaption');
+    cap.innerHTML = `<b>frame ${D.kf[k]}</b>` + ds.map(([l, i]) => {
+      let other = '';
+      if (sel.length > 1) { const o = sel.filter(m => m !== l).map(m => [m, ham(D.dd[i], D.ld[m])]).sort((x, y) => x[1] - y[1])[0]; other = ` · vs #${D.lid[o[0]]} ${o[1]}`; }
+      return `<div class="det"><span class="dot" style="background:${col(l)}"></span><span class="v">#${D.lid[l]}</span> oct ${D.do[i]} · desc ${ham(D.dd[i], D.ld[l])}${other} · err ${D.de[i].toFixed(1)} · u ${D.du[i]} v ${D.dv[i]}</div>`;
+    }).join('');
+    fig.append(crops, cap); g.append(fig);
+    const im = new Image();
+    im.onload = () => groups.forEach((gr, n) => {
+      const c = cvs[n].getContext('2d'), x0 = Math.round(gr.x) - CROP / 2, y0 = Math.round(gr.y) - CROP / 2;
+      c.fillStyle = css('--bit0'); c.fillRect(0, 0, CROP, CROP);
+      const sx = Math.max(0, x0), sy = Math.max(0, y0), sw = Math.min(D.imgW, x0 + CROP) - sx, sh = Math.min(D.imgH, y0 + CROP) - sy;
+      if (sw > 0 && sh > 0) c.drawImage(im, sx, sy, sw, sh, sx - x0, sy - y0, sw, sh);
+      for (const [l, i] of gr.ds) {
+        const r = 8 * Math.pow(D.scaleF, D.do[i]), x = D.du[i] - x0, y = D.dv[i] - y0;
+        c.strokeStyle = col(l); c.lineWidth = 1.5; c.beginPath(); c.arc(x, y, r, 0, 2 * Math.PI); c.stroke();
+        c.fillStyle = col(l); c.beginPath(); c.arc(x, y, 1.5, 0, 2 * Math.PI); c.fill();
+      }
+    });
+    frameURL(k).then(u => { if (u) im.src = u; else throw new Error('missing'); }).catch(() => { cap.insertAdjacentHTML('beforeend', '<div class="det">image not available</div>'); });
+  }
+  $('more').hidden = ks.length <= galShown;
+  $('more').textContent = `Show more frames (${ks.length - galShown} left)`;
+}
+$('more').addEventListener('click', () => { galShown += PAGE; renderInspector(); });
+$('clearSel').addEventListener('click', () => setSel([]));
+const clampF = v => Math.max(0, Math.min(N, Math.round(+v || 0)));
+document.querySelectorAll('#mSeg button').forEach(b => b.addEventListener('click', () => { st.mode = b.dataset.m; syncControls(); updateMeas(); }));
+$('tLm').addEventListener('change', e => { st.lm = e.target.checked; if (D) Plotly.restyle('plot3d', { visible: st.lm }, [1]); save(); });
+for (const [r, n, key] of [['kR', 'kN', 'k'], ['jR', 'jN', 'j']]) {
+  $(r).addEventListener('input', e => { st[key] = clampF(e.target.value); $(n).value = st[key]; updateMeas(); });
+  $(n).addEventListener('change', e => { st[key] = clampF(e.target.value); $(n).value = $(r).value = st[key]; updateMeas(); });
+}
+syncControls();
+picker();
+load();
+// Plotly's 3D click needs the button down during a redraw within 5 px of the marker, so detect clicks here:
+// a press and release without movement while a landmark is hovered toggles it
+let hovered = null, down = null;
+const p3 = $('plot3d');
+const hookPlot = () => {
+  if (p3._hooked || !p3.on) return; p3._hooked = true;
+  p3.on('plotly_hover', e => {
+    const p = e.points && e.points[0];
+    hovered = !p ? null : p.curveNumber === 1 ? p.pointNumber : (p.customdata !== undefined && p.data.mode === 'markers' && p.curveNumber > 4 ? p.customdata : null);
+  });
+  p3.on('plotly_unhover', () => { hovered = null; });
+  // keep the user's view when the plot is redrawn
+  p3.on('plotly_relayout', e => { if (e['scene.camera']) cam3d = e['scene.camera']; });
+};
+new MutationObserver(hookPlot).observe(p3, { childList: true });
+p3.addEventListener('pointerdown', e => { hookPlot(); down = { x: e.clientX, y: e.clientY, t: performance.now(), l: hovered }; }, true);
+p3.addEventListener('pointerup', e => {
+  if (!down) return;
+  const still = Math.hypot(e.clientX - down.x, e.clientY - down.y) < 5 && performance.now() - down.t < 700;
+  const l = down.l ?? hovered; down = null;
+  if (still && l !== null && D) toggleSel(l);
+}, true);
+const rerender = () => { picker(); render(); };
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rerender);
+new MutationObserver(rerender).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+})(D);
+</script>
+
+</body></html>
