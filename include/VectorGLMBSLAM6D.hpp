@@ -435,6 +435,7 @@ void print_map(const MapType & m)
 			int kfMinCloseUnassoc_ = 20;	 /**< ... and at least this many close stereo points are unassociated */
 			double kfMinParallaxPx_ = 10;	 /**< close needs this median rotation-compensated parallax (px) from the last keypose */
 			int kfReactLag_ = 3;			 /**< frames at or before best_DA_max_detection_time - this are settled: DA-based triggers apply */
+			bool repairBehindCamera_ = false; /**< after each iSAM2 update, move landmarks that ended up behind a camera observing them to their nearest measured depth and rebuild the component's iSAM2 */
 			double maxPoseStep_ = 0.2;	 /**< reject a component (weight -inf) if consecutive window poses are further apart than this [m]; <=0 disables */
 			bool kfSettledOnly_ = false;	 /**< promote only settled frames: time and overlap wait for the frame to settle too */
 			bool kfLog_ = false;			 /**< write resultFolder/keyframes.csv, one row per promotion */
@@ -712,6 +713,64 @@ void print_map(const MapType & m)
 						f << " zPrevEst " << c.current_estimate.read().at<gtsam::Pose3>(k).transformTo(c.current_estimate.read().at<gtsam::Point3>(l)).z();
 					f << "\n";
 				}
+			}
+		}
+
+		/** world position of the associated measurement of lm with the smallest positive depth; lm.position if there is none */
+		gtsam::Point3 nearestMeasuredPosition(VectorGLMBComponent6D &c, const OrbslamMapPoint &lm)
+		{
+			gtsam::Point3 best = lm.position;
+			double maxDisparity = 0;
+			for (int k : lm.is_detected)
+			{
+				auto range = c.DA_bimap_[k].right.equal_range(lm.id);
+				for (auto it = range.first; it != range.second; ++it)
+				{
+					const auto &z = c.poses_[k].stereo_points[it->second];
+					double disparity = z.uL() - z.uR();
+					if (disparity <= maxDisparity)
+						continue;
+					maxDisparity = disparity;
+					const auto &cam = config.camera_parameters_[0];
+					double depth = config.stereo_baseline_f / disparity;
+					best = c.poses_[k].pose.transformFrom(gtsam::Point3((z.uL() - cam.cx) * depth / cam.fx, (z.v() - cam.cy) * depth / cam.fy, depth));
+				}
+			}
+			return best;
+		}
+
+		/**
+		 * repairBehindCamera: a Gauss-Newton step on a stereo point that starts beyond twice its measured depth overshoots
+		 * behind the camera. The stereo factor has zero Jacobians there, so the next update throws an indeterminate system.
+		 * Restart such landmarks at their nearest measured depth and relinearize the component, keeping its associations.
+		 * Call after loadEstimate.
+		 */
+		void repairBehindCamera(VectorGLMBComponent6D &c)
+		{
+			if (!config.repairBehindCamera_)
+				return;
+			for (int tries = 0; tries < 3; tries++)
+			{
+				std::set<int> behind;
+				for (int k = 0; k < (int)c.DA_bimap_.size(); k++)
+					for (const auto &a : c.DA_bimap_[k].left)
+						if (c.current_estimate.read().exists(a.second) &&
+							c.poses_[k].pose.transformTo(c.landmarks_[a.second - c.landmarks_[0].id].position).z() <= 0)
+							behind.insert(a.second);
+				if (behind.empty())
+					return;
+				for (int id : behind)
+				{
+					auto &lm = c.landmarks_[id - c.landmarks_[0].id];
+					lm.position = nearestMeasuredPosition(c, lm);
+				}
+#pragma omp critical(repairBehind)
+				std::cout << "repairBehindCamera: iteration " << iteration_ << " component " << (&c - &components_[0]) << " landmarks " << behind.size() << "\n";
+				resetIsam(c);
+				updateGraph(c);
+				c.isam_result = isamUpdate(c);
+				c.current_estimate.reset(isamEstimate(c));
+				loadEstimate(c);
 			}
 		}
 
@@ -2800,6 +2859,8 @@ void print_map(const MapType & m)
 			config.kfMinParallaxPx_ = node["kfMinParallaxPx"].as<double>();
 		if (node["kfReactLag"])
 			config.kfReactLag_ = node["kfReactLag"].as<int>();
+		if (node["repairBehindCamera"])
+			config.repairBehindCamera_ = node["repairBehindCamera"].as<bool>();
 		if (node["maxPoseStep"])
 			config.maxPoseStep_ = node["maxPoseStep"].as<double>();
 		if (node["kfSettledOnly"])
@@ -3748,6 +3809,9 @@ void print_map(const MapType & m)
 
 					try{
 					c.isam_result = isamUpdate(c);
+					c.current_estimate.reset(isamEstimate(c));
+					loadEstimate(c);
+					repairBehindCamera(c);
 					}catch(const std::exception& e){
 						dumpIndeterminate(c, e);
 						std::cout << termcolor::red <<  e.what();
@@ -3758,8 +3822,6 @@ void print_map(const MapType & m)
 						continue;
 						
 					}
-					c.current_estimate.reset(isamEstimate(c));
-					loadEstimate(c);
 
 					moveBirth(c);
 					updateMetaStates(c);
@@ -3804,6 +3866,9 @@ void print_map(const MapType & m)
 				for(int isam_i = 0; isam_i < config.numLevenbergIterations_; isam_i++){
 					c.isam->update();
 				}
+				c.current_estimate.reset(isamEstimate(c));
+				loadEstimate(c);
+				repairBehindCamera(c);
 			
 			}catch(const std::exception& e){
 					dumpIndeterminate(c, e);
@@ -3820,10 +3885,6 @@ void print_map(const MapType & m)
 					continue;
 			}
 			
-			c.current_estimate.reset(isamEstimate(c));
-			
-			
-			loadEstimate(c);
 			moveBirth(c);
 			updateMetaStates(c);
 			updateFoV(c);
