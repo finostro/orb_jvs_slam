@@ -7,7 +7,6 @@ minframe: 0
 maxframe: 20000
 staticframes: 0
 
-PE: 1e-10
 logExistenceOdds: -3.4
 PD: 0.2
 numIterations: 2700
@@ -147,13 +146,7 @@ ORBextractor.minThFAST: 7 #7
 
 
 # Camera frames per second 
-Camera.fps: 20
 camera.focal_length: 458.0
-camera.baseline: 0.110074
-camera.principal_point: 
-        rows: 2
-        cols: 1
-        data: [379.999 , 255.238]
 
 
 # best configuration so far (calpbt16s4dx5t: ~1.90x faster across EuRoC with ~30.4 mm mean ATE)
