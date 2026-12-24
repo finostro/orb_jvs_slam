@@ -452,6 +452,9 @@ void print_map(const MapType & m)
 			int kfMinCloseUnassoc_ = 20;	 /**< ... and at least this many close stereo points are unassociated */
 			double kfMinParallaxPx_ = 10;	 /**< close needs this median rotation-compensated parallax (px) from the last keypose */
 			int kfReactLag_ = 3;			 /**< frames at or before best_DA_max_detection_time - this are settled: DA-based triggers apply */
+			bool repairBehindCamera_ = false; /**< after each iSAM2 update, move landmarks that ended up behind a camera observing them to their nearest measured depth and rebuild the component's iSAM2 */
+			double maxPoseStep_ = 0; 	 /**< reject a component (weight -inf) if consecutive window poses are further apart than this [m]; <=0 disables */
+			bool kfSettledOnly_ = false;	 /**< promote only settled frames: time and overlap wait for the frame to settle too */
 			bool kfLog_ = false;			 /**< write resultFolder/keyframes.csv, one row per promotion */
 		} config;
 
@@ -731,6 +734,66 @@ void print_map(const MapType & m)
 						f << " zPrevEst " << c.current_estimate.read().at<gtsam::Pose3>(k).transformTo(c.current_estimate.read().at<gtsam::Point3>(l)).z();
 					f << "\n";
 				}
+			}
+		}
+
+		/** world position of the associated measurement of lm with the smallest positive depth; lm.position if there is none */
+		gtsam::Point3 nearestMeasuredPosition(VectorGLMBComponent6D &c, const OrbslamMapPoint &lm)
+		{
+			gtsam::Point3 best = lm.position;
+			double maxDisparity = 0;
+			for (int k : lm.is_detected)
+			{
+				auto range = c.DA_bimap_[k].right.equal_range(lm.id);
+				for (auto it = range.first; it != range.second; ++it)
+				{
+					if (isMonoMeas(c.poses_[k], it->second))
+						continue; // no depth
+					const auto &z = c.poses_[k].stereo_points[it->second];
+					double disparity = z.uL() - z.uR();
+					if (disparity <= maxDisparity)
+						continue;
+					maxDisparity = disparity;
+					const auto &cam = config.camera_parameters_[0];
+					double depth = config.stereo_baseline_f / disparity;
+					best = c.poses_[k].pose.transformFrom(gtsam::Point3((z.uL() - cam.cx) * depth / cam.fx, (z.v() - cam.cy) * depth / cam.fy, depth));
+				}
+			}
+			return best;
+		}
+
+		/**
+		 * repairBehindCamera: a Gauss-Newton step on a stereo point that starts beyond twice its measured depth overshoots
+		 * behind the camera. The stereo factor has zero Jacobians there, so the next update throws an indeterminate system.
+		 * Restart such landmarks at their nearest measured depth and relinearize the component, keeping its associations.
+		 * Only stereo measurements are considered (a monocular one has no depth to restart from). Call after loadEstimate.
+		 */
+		void repairBehindCamera(VectorGLMBComponent6D &c)
+		{
+			if (!config.repairBehindCamera_)
+				return;
+			for (int tries = 0; tries < 3; tries++)
+			{
+				std::set<int> behind;
+				for (int k = 0; k < (int)c.DA_bimap_.size(); k++)
+					for (const auto &a : c.DA_bimap_[k].left)
+						if (!isMonoMeas(c.poses_[k], a.first) && c.current_estimate.read().exists(a.second) &&
+							c.poses_[k].pose.transformTo(c.landmarks_[a.second - c.landmarks_[0].id].position).z() <= 0)
+							behind.insert(a.second);
+				if (behind.empty())
+					return;
+				for (int id : behind)
+				{
+					auto &lm = c.landmarks_[id - c.landmarks_[0].id];
+					lm.position = nearestMeasuredPosition(c, lm);
+				}
+#pragma omp critical(repairBehind)
+				std::cout << "repairBehindCamera: iteration " << iteration_ << " component " << (&c - &components_[0]) << " landmarks " << behind.size() << "\n";
+				resetIsam(c);
+				updateGraph(c);
+				c.isam_result = isamUpdate(c);
+				c.current_estimate.reset(isamEstimate(c));
+				loadEstimate(c);
 			}
 		}
 
@@ -1889,6 +1952,7 @@ void print_map(const MapType & m)
 		 *  track:   tracked < kfTrackRatio * tracked at the last keypose
 		 *  close:   close tracked < kfMinCloseTracked, close unassociated >= kfMinCloseUnassoc, parallax >= kfMinParallaxPx
 		 * All but time need kfMinDt seconds since the last keypose. Both time limits allow 1 ms of stamp rounding.
+		 * kfSettledOnly: only settled frames are considered at all, so every trigger sees settled associations.
 		 */
 		void maybePromoteKeyposes()
 		{
@@ -1926,6 +1990,8 @@ void print_map(const MapType & m)
 				const int gap = k - r;
 				const double dt = components_[0].poses_[k].stamp - components_[0].poses_[r].stamp;
 				const bool settled = k <= settledEnd;
+				if (config.kfSettledOnly_ && !settled)
+					break; // settled frames are a prefix of the scan
 				double overlap = 0, nRefVis = 0, nTracked = 0, nTrackedRef = 0, nCloseAssoc = 0, nCloseUnassoc = 0, parallax = 0;
 				for (size_t i = 0; i < components_.size(); i++)
 				{
@@ -3048,6 +3114,12 @@ void print_map(const MapType & m)
 			config.kfMinParallaxPx_ = node["kfMinParallaxPx"].as<double>();
 		if (node["kfReactLag"])
 			config.kfReactLag_ = node["kfReactLag"].as<int>();
+		if (node["repairBehindCamera"])
+			config.repairBehindCamera_ = node["repairBehindCamera"].as<bool>();
+		if (node["maxPoseStep"])
+			config.maxPoseStep_ = node["maxPoseStep"].as<double>();
+		if (node["kfSettledOnly"])
+			config.kfSettledOnly_ = node["kfSettledOnly"].as<bool>();
 		if (node["kfLog"])
 			config.kfLog_ = node["kfLog"].as<bool>();
 		if (config.adaptiveKeypose_ && !config.imu_)
@@ -4083,6 +4155,9 @@ void print_map(const MapType & m)
 
 					try{
 					c.isam_result = isamUpdate(c);
+					c.current_estimate.reset(isamEstimate(c));
+					loadEstimate(c);
+					repairBehindCamera(c);
 					}catch(const std::exception& e){
 						dumpIndeterminate(c, e);
 						std::cout << termcolor::red <<  e.what();
@@ -4093,8 +4168,6 @@ void print_map(const MapType & m)
 						continue;
 						
 					}
-					c.current_estimate.reset(isamEstimate(c));
-					loadEstimate(c);
 
 					moveBirth(c);
 					updateMetaStates(c);
@@ -4139,6 +4212,9 @@ void print_map(const MapType & m)
 				for(int isam_i = 0; isam_i < config.numLevenbergIterations_; isam_i++){
 					c.isam->update();
 				}
+				c.current_estimate.reset(isamEstimate(c));
+				loadEstimate(c);
+				repairBehindCamera(c);
 			
 			}catch(const std::exception& e){
 					dumpIndeterminate(c, e);
@@ -4155,10 +4231,6 @@ void print_map(const MapType & m)
 					continue;
 			}
 			
-			c.current_estimate.reset(isamEstimate(c));
-			
-			
-			loadEstimate(c);
 			moveBirth(c);
 			updateMetaStates(c);
 			updateFoV(c);
@@ -4213,6 +4285,22 @@ void print_map(const MapType & m)
 			auto pair = std::make_pair(c.DA_bimap_, to_insert);
 			uint64_t pairHash = (config.visitedPruneLogRatio_ > 0 || config.visitedMaxEntries_ > 0 || config.isamCacheSize_ > 0 || config.isamPersistentSharing_) ? daHash(pair.first) : 0;
 
+
+			for ( int numpose =minpose_+1 ; config.maxPoseStep_ > 0 && numpose < maxpose_; numpose++){
+				double dist = (c.poses_[numpose].pose.translation()-c.poses_[numpose-1].pose.translation()).norm();
+				if (dist>config.maxPoseStep_){
+					std::cout << termcolor::red << "dist to high setting w to -inf"  << "\n";
+					// std::cout << "loglikelihood " << c.odometries_[numpose-1]->error(c.current_estimate) << "\n";
+					std::cout << "dist " << dist << "\n" << termcolor::reset ;
+				
+					c.logweight_ = -std::numeric_limits<double>::infinity();
+					rebuildIsam(c);
+					break;
+				}
+				
+
+				//assert (dist<0.1);
+			}
 			trace_row.logweight = c.logweight_;
 			trace_row.max_detection_time = max_detection_time_;
 			if (trace_row.frontier_k >= 0)
