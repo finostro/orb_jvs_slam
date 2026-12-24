@@ -419,6 +419,7 @@ void print_map(const MapType & m)
 			bool twinDiag_ = false; /**< write twin_diag.csv */
 			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
 			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
+			double maxDisparityRatio_ = 0; /**< >0: a stereo measurement is a candidate for a landmark only if measured and predicted disparity differ by at most this factor. Beyond 2 a Gauss-Newton step can throw the landmark behind the camera */
 			bool splitKeepBirth_ = false; /**< splitLM never moves away the source landmark's own birth measurement, which sampleDA assumes it holds */
 			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
 			bool mergeLog_ = false; /**< write merge_log.csv */
@@ -3073,6 +3074,8 @@ void print_map(const MapType & m)
 			config.twinDiag_ = node["twinDiag"].as<bool>();
 		if (node["mergeLM"])
 			config.mergeLM_ = node["mergeLM"].as<bool>();
+		if (node["maxDisparityRatio"])
+			config.maxDisparityRatio_ = node["maxDisparityRatio"].as<double>();
 		if (node["splitKeepBirth"])
 			config.splitKeepBirth_ = node["splitKeepBirth"].as<bool>();
 		if (node["splitLM"])
@@ -7637,6 +7640,12 @@ void print_map(const MapType & m)
 						auto &z = pose.stereo_points[nz];
 						if (std::abs(z.uL() - predictedZ.uL()) > stereoGate || std::abs(z.v() - predictedZ.v()) > stereoGate)
 							return;
+						if (config.maxDisparityRatio_ > 0)
+						{
+							const double measured = z.uL() - z.uR(), predicted = predictedZ.uL() - predictedZ.uR();
+							if (measured > config.maxDisparityRatio_ * predicted || predicted > config.maxDisparityRatio_ * measured)
+								return;
+						}
 						error_scalar = (z - predictedZ).vector().norm();
 					}
 					else
