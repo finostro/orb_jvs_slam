@@ -392,6 +392,7 @@ void print_map(const MapType & m)
 			bool twinDiag_ = false; /**< write twin_diag.csv */
 			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
 			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
+			bool splitKeepBirth_ = false; /**< splitLM never moves away the source landmark's own birth measurement, which sampleDA assumes it holds */
 			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
 			bool mergeLog_ = false; /**< write merge_log.csv */
 			/** mergeMH: after the Gibbs sweeps, up to mergeMHTries landmark pairs within mergeMHRadius and mergeMHMaxBits descriptor bits
@@ -3023,6 +3024,8 @@ void print_map(const MapType & m)
 			config.twinDiag_ = node["twinDiag"].as<bool>();
 		if (node["mergeLM"])
 			config.mergeLM_ = node["mergeLM"].as<bool>();
+		if (node["splitKeepBirth"])
+			config.splitKeepBirth_ = node["splitKeepBirth"].as<bool>();
 		if (node["splitLM"])
 			config.splitLM_ = node["splitLM"].as<bool>();
 		if (node["mergeLog"])
@@ -5335,7 +5338,7 @@ void print_map(const MapType & m)
 						match = true;
 					if (match)
 					{
-						if (useMono() && isBirthMeas(src, c.poses_[*kIt], mnz))
+						if ((useMono() || config.splitKeepBirth_) && isBirthMeas(src, c.poses_[*kIt], mnz))
 							takesSrcBirth = true;
 						moves.push_back({*kIt, mnz});
 					}
