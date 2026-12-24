@@ -274,6 +274,7 @@ void print_map(const MapType & m)
 
 			int lmExistenceProb_;
 			int numIterations_; /**< number of iterations of main algorithm */
+			double iterationsPerFrame_ = 0; /**< >0: numIterations is this times the number of loaded frames, so the window advances at the same rate on every sequence */
 			double initTemp_;
 			double tempFactor_;
 			Eigen::Matrix3d anchorInfo_;		   /** information for anchor edges, should be low*/
@@ -2581,6 +2582,11 @@ void print_map(const MapType & m)
 		}
 		startingStamp = vTimestampsCam[0];
 		nImages = vstrImageLeft.size();
+		if (config.iterationsPerFrame_ > 0)
+		{
+			config.numIterations_ = std::lround(config.iterationsPerFrame_ * nImages);
+			std::cout << "iterationsPerFrame: " << config.numIterations_ << " iterations for " << nImages << " frames\n";
+		}
 
 		cv::Mat imLeft, imRight;
 		cv::Mat imLeft_rect, imRight_rect;
@@ -2939,6 +2945,8 @@ void print_map(const MapType & m)
 		config.numLandmarks_ = node["numLandmarks"].as<int>();
 		config.numGibbs_ = node["numGibbs"].as<int>();
 		config.numIterations_ = node["numIterations"].as<int>();
+		if (node["iterationsPerFrame"])
+			config.iterationsPerFrame_ = node["iterationsPerFrame"].as<double>();
 		config.numLevenbergIterations_ = node["numLevenbergIterations"].as<int>();
 		config.xlim_.push_back(node["xlim"][0].as<double>());
 		config.xlim_.push_back(node["xlim"][1].as<double>());
