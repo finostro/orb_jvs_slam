@@ -2902,10 +2902,30 @@ void print_map(const MapType & m)
 		}
 	}
 
+	/** the yaml root, remembering which keys were looked up */
+	struct TrackedYaml
+	{
+		const YAML::Node root;
+		std::set<std::string> used;
+		const YAML::Node operator[](const std::string &key)
+		{
+			used.insert(key);
+			return root[key];
+		}
+		std::vector<std::string> unused() const
+		{
+			std::vector<std::string> keys;
+			for (const auto &kv : root)
+				if (!used.count(kv.first.as<std::string>()))
+					keys.push_back(kv.first.as<std::string>());
+			return keys;
+		}
+	};
+
 	void VectorGLMBSLAM6D::loadConfig(std::string filename)
 	{
 
-		YAML::Node node = YAML::LoadFile(filename);
+		TrackedYaml node{YAML::LoadFile(filename), {}};
 
 		config.MeasurementLikelihoodThreshold_ =
 			node["MeasurementLikelihoodThreshold"].as<double>();
@@ -3446,6 +3466,18 @@ void print_map(const MapType & m)
 
 		orbExtractorInvScaleFactors = mpORBextractorLeft->GetInverseScaleFactors();
 		orbExtractorScaleFactors = mpORBextractorLeft->GetScaleFactors();
+
+		// a key nothing read is a typo, a key of another version, or an option of a mode that is off
+		const bool strict = node["strictConfig"] && node["strictConfig"].as<bool>();
+		std::string unusedKeys;
+		for (auto &key : node.unused())
+			unusedKeys += " " + key;
+		if (!unusedKeys.empty())
+		{
+			if (strict)
+				throw std::runtime_error("config keys not used:" + unusedKeys);
+			std::cerr << termcolor::yellow << "WARNING: config keys not used:" << unusedKeys << termcolor::reset << "\n";
+		}
 	}
 
 	double VectorGLMBSLAM6D::distance(PoseType *pose, PointType *lm)
