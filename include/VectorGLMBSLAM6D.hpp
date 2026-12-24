@@ -140,8 +140,31 @@ namespace rfs
 
 
 
+	/** what each frame of the window contributed to a hypothesis weight, for the frames that stop counting when they leave the window */
+	struct WindowScore
+	{
+		int start = 0;				   /**< minpose_ the weight refers to */
+		std::vector<double> perFrame; /**< contribution of frames start, start+1, ... */
+
+		/** move the window start to minpose. @return what to subtract from the weight: the frames left behind, except permanent keyposes */
+		template <typename IsPermanent>
+		double advance(int minpose, IsPermanent &&isPermanent)
+		{
+			double left = 0;
+			const int n = std::min<int>(minpose - start, perFrame.size());
+			for (int i = 0; i < n; i++)
+				if (!isPermanent(start + i))
+					left += perFrame[i];
+			if (n > 0)
+				perFrame.erase(perFrame.begin(), perFrame.begin() + n);
+			start = std::max(start, minpose);
+			return left;
+		}
+	};
+
 	struct EstimateWeight{
 		double weight;
+		WindowScore windowScore; /**< rescoreWindow */
 		std::vector<StampedPose> trajectory;
 		gtsam::Values estimate;
 
@@ -376,6 +399,10 @@ void print_map(const MapType & m)
 			double imuInitTime_ = 1.0; /**< IMU seconds from the first frame, assumed static: gravity direction and gyro bias */
 			std::vector<double> imuPriorSigmas_ = {0.05, 0.2, 0.01}; /**< frame 0 priors: velocity, accel bias, gyro bias */
 			double perturbImu_ = 0; /**< >0 (with imu): perturb the window by integrating IMU noise scaled by this instead of perturbTrans/perturbRot */
+			/** rescoreWindow: a frame that leaves the window without being a permanent keypose stops counting in the weight. Subtract what it
+			 * contributed from every stored hypothesis at that moment, so hypotheses from before and after a window step can be compared.
+			 * Otherwise each step raises all new weights by the clutter terms of the lost frame and the older hypotheses are pruned. */
+			bool rescoreWindow_ = false;
 			size_t visitedMaxEntries_ = 0; /**< >0: keep at most this many visited_ entries, dropping the lowest weights */
 			double isamDogleg_ = 0; /**< >0: iSAM2 uses Powell's dogleg with this initial trust-region radius instead of Gauss-Newton */
 			bool rebuildIsamOnResample_ = false; /**< when a component is given a hypothesis its iSAM2 does not hold, rebuild the iSAM2 from that hypothesis instead of updating the old one */
@@ -1334,6 +1361,7 @@ void print_map(const MapType & m)
 		struct IsamState
 		{
 			double weight;
+			WindowScore windowScore; /**< rescoreWindow */
 			std::shared_ptr<gtsam::ISAM2> isam;
 			gtsam::CowPtr<gtsam::Values> estimate;
 			gtsam::CowPtr<VectorGLMBComponent6D::OdometryIndexMap> odometry_indices;
@@ -1824,6 +1852,23 @@ void print_map(const MapType & m)
 		};
 		using VisitedMap = std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight, VisitedCmp>;
 		VisitedMap visited_;
+		std::vector<WindowScore> windowScores_; /**< rescoreWindow: per component, at the last calculateWeight */
+
+		/** rescoreWindow: bring the stored weights to the current minpose_ */
+		void rescoreVisited()
+		{
+			auto isPermanent = [this](int k) { return isPermanentKeypose(k); };
+			double best = -std::numeric_limits<double>::infinity();
+			for (auto &v : visited_)
+			{
+				v.second.weight -= v.second.windowScore.advance(minpose_, isPermanent);
+				best = std::max(best, v.second.weight);
+			}
+			for (auto &s : isamCache_)
+				s.second.weight -= s.second.windowScore.advance(minpose_, isPermanent);
+			if (!visited_.empty())
+				bestWeight_ = best;
+		}
 		// hashes and weights of entries dropped by visitedPruneLogRatio that the maxWeightDifference
 		// rule would still keep; re-inserting one is refused as if the entry were still in visited_
 		std::unordered_map<uint64_t, double> visitedTombstones_;
@@ -2436,7 +2481,7 @@ void print_map(const MapType & m)
 						continue;
 					uint64_t h = daHash(comp.DA_bimap_);
 					if (needed.count(h) && !prevActive.count(h))
-						prevActive.emplace(h, IsamState{comp.logweight_, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
+						prevActive.emplace(h, IsamState{comp.logweight_, {}, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
 				}
 			}
 		}
@@ -2970,6 +3015,10 @@ void print_map(const MapType & m)
 			config.fovCacheVerify_ = node["fovCacheVerify"].as<bool>();
 		if (node["predictScale"])
 			config.predictScale_ = node["predictScale"].as<bool>();
+		if (node["rescoreWindow"])
+			config.rescoreWindow_ = node["rescoreWindow"].as<bool>();
+		if (config.rescoreWindow_ && node["visHMM"])
+			throw std::runtime_error("rescoreWindow does not support visHMM (its detection terms are per landmark, not per frame)");
 		if (node["visitedMaxEntries"])
 			config.visitedMaxEntries_ = node["visitedMaxEntries"].as<size_t>();
 		if (node["rebuildIsamOnResample"])
@@ -4099,6 +4148,9 @@ void print_map(const MapType & m)
 				bestVisited = std::max(bestVisited, v.second.weight);
 		}
 		// if (iteration_ % 15 == 0)
+		windowScores_.resize(components_.size());
+		if (config.rescoreWindow_)
+			rescoreVisited();
 		if (visited_.size() > 0)
 		{
 			sampleComponents();
@@ -4312,6 +4364,7 @@ void print_map(const MapType & m)
 
 			EstimateWeight to_insert;
 			to_insert.weight = c.logweight_;
+			to_insert.windowScore = windowScores_[i];
 			to_insert.trajectory.resize(c.poses_.size() );
 			to_insert.estimate = c.current_estimate.read();
 			int max_detection_time_ = std::max(maxpose_ - 1, 0);
@@ -4391,7 +4444,7 @@ void print_map(const MapType & m)
 					auto isamSnap = config.isamPersistentSharing_
 										? c.isam->fork()
 										: std::make_shared<gtsam::ISAM2>(*c.isam);
-					state = {c.logweight_, std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
+					state = {c.logweight_, windowScores_[i], std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
 				}
 			}
 
@@ -4506,8 +4559,19 @@ void print_map(const MapType & m)
 		double info_logw =0;
 		double descriptor_logw=0;
 		double scale_logw=0;
-		for (int k = 0; k < c.poses_.size(); k++)
+		WindowScore window;
+		window.start = minpose_;
+		if (config.rescoreWindow_)
+			window.perFrame.assign(std::max(0, maxpose_ - minpose_), 0.0);
+		double sumBefore = 0;
+		for (int k = 0; k <= (int)c.poses_.size(); k++)
 		{
+			const double sum = pd_logw + kappa_logw + info_logw + descriptor_logw + scale_logw;
+			if (k > minpose_ && k <= minpose_ + (int)window.perFrame.size())
+				window.perFrame[k - 1 - minpose_] = sum - sumBefore;
+			sumBefore = sum;
+			if (k == (int)c.poses_.size())
+				break;
 			if(!c.poses_[k].isKeypose){
 				continue;
 			}
@@ -4711,6 +4775,12 @@ void print_map(const MapType & m)
 		}
 		logw += lm_exist_w;
 		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate.read());
+		for (int i = 0; i < (int)window.perFrame.size(); i++)
+			for (auto &a : c.DA_bimap_[minpose_ + i].left)
+				if (c.poses_[minpose_ + i].Z_[a.first])
+					window.perFrame[i] -= c.poses_[minpose_ + i].Z_[a.first]->error(c.current_estimate.read());
+		if (config.rescoreWindow_ && windowScores_.size() == components_.size())
+			windowScores_[&c - &components_[0]] = std::move(window);
 		// Laplace term -0.5*log det(H). The Bayes tree is whitened, so H = R^T R and
 		// log det(H) = 2 * sum over cliques of log det(R_clique).
 		if (config.isamPersistentSharing_)
