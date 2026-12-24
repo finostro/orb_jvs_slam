@@ -401,6 +401,7 @@ void print_map(const MapType & m)
 			double perturbImu_ = 0; /**< >0 (with imu): perturb the window by integrating IMU noise scaled by this instead of perturbTrans/perturbRot */
 			/** rescoreWindow: a frame that leaves the window without being a permanent keypose stops counting in the weight. Subtract what it
 			 * contributed from every stored hypothesis at that moment, so hypotheses from before and after a window step can be compared.
+			 * New hypotheses also explain the frames that just entered: shift the stored ones by the median change from parent to child.
 			 * Otherwise each step raises all new weights by the clutter terms of the lost frame and the older hypotheses are pruned. */
 			bool rescoreWindow_ = false;
 			size_t visitedMaxEntries_ = 0; /**< >0: keep at most this many visited_ entries, dropping the lowest weights */
@@ -1855,6 +1856,32 @@ void print_map(const MapType & m)
 		VisitedMap visited_;
 		std::vector<WindowScore> windowScores_; /**< rescoreWindow: per component, at the last calculateWeight */
 
+		std::vector<double> parentWeights_; /**< rescoreWindow: per component, weight of the hypothesis it was given, at the current minpose_ */
+		int scoredMinpose_ = -1, scoredMaxpose_ = -1; /**< rescoreWindow: window the stored weights refer to */
+
+		/** rescoreWindow, after the components are weighted: if the window moved, shift the stored weights to the new one and restart the search for the best */
+		void alignVisited()
+		{
+			if (minpose_ == scoredMinpose_ && maxpose_ == scoredMaxpose_)
+				return;
+			scoredMinpose_ = minpose_;
+			scoredMaxpose_ = maxpose_;
+			std::vector<double> change;
+			for (size_t i = 0; i < components_.size() && i < parentWeights_.size(); i++)
+				if (std::isfinite(components_[i].logweight_) && std::isfinite(parentWeights_[i]))
+					change.push_back(components_[i].logweight_ - parentWeights_[i]);
+			if (change.empty())
+				return;
+			std::nth_element(change.begin(), change.begin() + change.size() / 2, change.end());
+			const double shift = change[change.size() / 2];
+			for (auto &v : visited_)
+				v.second.weight += shift;
+			for (auto &s : isamCache_)
+				s.second.weight += shift;
+			// the best state (output, coverage) is the best of the current window, as without rescoreWindow
+			bestWeight_ = -std::numeric_limits<double>::infinity();
+		}
+
 		/** rescoreWindow: bring the stored weights to the current minpose_ */
 		void rescoreVisited()
 		{
@@ -2486,6 +2513,9 @@ void print_map(const MapType & m)
 				}
 			}
 		}
+		parentWeights_.clear();
+		for (auto &da : da1s)
+			parentWeights_.push_back(da->second.weight);
 		// components are independent; the diagnostic csv and crossover stay sequential
 		#pragma omp parallel for schedule(dynamic) if (config.dumpIndeterminate_ == 0 && !config.doCrossover)
 		for (int i = 0; i < components_.size(); i++)
@@ -4417,6 +4447,9 @@ void print_map(const MapType & m)
 			checkGraph(c);
 			pending[i] = {true, std::move(pair), pairHash};
 		}
+
+		if (config.rescoreWindow_)
+			alignVisited();
 
 		for (int i = 0; i < components_.size(); i++)
 		{
