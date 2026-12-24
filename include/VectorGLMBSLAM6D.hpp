@@ -426,6 +426,7 @@ void print_map(const MapType & m)
 			bool fovFreezeOld_ = false; /**< with fovCacheTol: stop re-testing visibility from keyposes before minpose (changes results) */
 			/** Monocular measurement mode: "none" (baseline stereo-only), "additional" (Option 1: stereo + unmatched mono), "split" (Option 2: all mono, stereo only for birth) */
 			std::string monoMode_ = "none";
+			enum class Mono { NONE, ADDITIONAL, SPLIT } mono_ = Mono::NONE; /**< monoMode_ parsed by loadConfig; tested in the hot loops */
 			double monoPD_ = -1.0; /**< base per-camera monocular PD (<0: default 0.1 for additional, 0.2 for split) */
 			double monoLogKappa_ = -13.0; /**< clutter log-intensity for a single 2D monocular measurement */
 			Eigen::Matrix2d monoInfo_ = Eigen::Matrix2d::Identity(); /**< 2x2 pixel information matrix for monocular factors */
@@ -879,9 +880,9 @@ void print_map(const MapType & m)
 		}
 
 		/** monocular mode helpers */
-		bool useMono() const { return config.monoMode_ != "none"; }
-		bool isMonoAdditional() const { return config.monoMode_ == "additional"; }
-		bool isMonoSplit() const { return config.monoMode_ == "split"; }
+		bool useMono() const { return config.mono_ != Config::Mono::NONE; }
+		bool isMonoAdditional() const { return config.mono_ == Config::Mono::ADDITIONAL; }
+		bool isMonoSplit() const { return config.mono_ == Config::Mono::SPLIT; }
 		MeasType measType(const OrbslamPose &pose, int nz) const { return useMono() ? pose.meas_type[nz] : MeasType::STEREO; }
 		bool isMonoMeas(const OrbslamPose &pose, int nz) const { return useMono() && pose.meas_type[nz] != MeasType::STEREO; }
 		int numChannels() const { return isMonoAdditional() ? 3 : (isMonoSplit() ? 2 : 1); }
@@ -3132,6 +3133,7 @@ void print_map(const MapType & m)
 			config.monoMode_ = node["monoMode"].as<std::string>();
 		if (config.monoMode_ != "none" && config.monoMode_ != "additional" && config.monoMode_ != "split")
 			throw std::runtime_error("unknown monoMode " + config.monoMode_ + " (expected none, additional, or split)");
+		config.mono_ = config.monoMode_ == "none" ? Config::Mono::NONE : (config.monoMode_ == "split" ? Config::Mono::SPLIT : Config::Mono::ADDITIONAL);
 		if (useMono() && visHMM())
 			throw std::runtime_error("visHMM is not supported with monoMode != none");
 		if (node["monoPD"])
