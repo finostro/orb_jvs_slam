@@ -140,8 +140,31 @@ namespace rfs
 
 
 
+	/** what each frame of the window contributed to a hypothesis weight, for the frames that stop counting when they leave the window */
+	struct WindowScore
+	{
+		int start = 0;				   /**< minpose_ the weight refers to */
+		std::vector<double> perFrame; /**< contribution of frames start, start+1, ... */
+
+		/** move the window start to minpose. @return what to subtract from the weight: the frames left behind, except permanent keyposes */
+		template <typename IsPermanent>
+		double advance(int minpose, IsPermanent &&isPermanent)
+		{
+			double left = 0;
+			const int n = std::min<int>(minpose - start, perFrame.size());
+			for (int i = 0; i < n; i++)
+				if (!isPermanent(start + i))
+					left += perFrame[i];
+			if (n > 0)
+				perFrame.erase(perFrame.begin(), perFrame.begin() + n);
+			start = std::max(start, minpose);
+			return left;
+		}
+	};
+
 	struct EstimateWeight{
 		double weight;
+		WindowScore windowScore; /**< rescoreWindow */
 		std::vector<StampedPose> trajectory;
 		gtsam::Values estimate;
 
@@ -274,6 +297,7 @@ void print_map(const MapType & m)
 
 			int lmExistenceProb_;
 			int numIterations_; /**< number of iterations of main algorithm */
+			double iterationsPerFrame_ = 0; /**< >0: numIterations is this times the number of loaded frames, so the window advances at the same rate on every sequence */
 			double initTemp_;
 			double tempFactor_;
 			Eigen::Matrix3d anchorInfo_;		   /** information for anchor edges, should be low*/
@@ -375,6 +399,11 @@ void print_map(const MapType & m)
 			double imuInitTime_ = 1.0; /**< IMU seconds from the first frame, assumed static: gravity direction and gyro bias */
 			std::vector<double> imuPriorSigmas_ = {0.05, 0.2, 0.01}; /**< frame 0 priors: velocity, accel bias, gyro bias */
 			double perturbImu_ = 0; /**< >0 (with imu): perturb the window by integrating IMU noise scaled by this instead of perturbTrans/perturbRot */
+			/** rescoreWindow: a frame that leaves the window without being a permanent keypose stops counting in the weight. Subtract what it
+			 * contributed from every stored hypothesis at that moment, so hypotheses from before and after a window step can be compared.
+			 * New hypotheses also explain the frames that just entered: shift the stored ones by the median change from parent to child.
+			 * Otherwise each step raises all new weights by the clutter terms of the lost frame and the older hypotheses are pruned. */
+			bool rescoreWindow_ = false;
 			size_t visitedMaxEntries_ = 0; /**< >0: keep at most this many visited_ entries, dropping the lowest weights */
 			double isamDogleg_ = 0; /**< >0: iSAM2 uses Powell's dogleg with this initial trust-region radius instead of Gauss-Newton */
 			bool rebuildIsamOnResample_ = false; /**< when a component is given a hypothesis its iSAM2 does not hold, rebuild the iSAM2 from that hypothesis instead of updating the old one */
@@ -391,6 +420,8 @@ void print_map(const MapType & m)
 			bool twinDiag_ = false; /**< write twin_diag.csv */
 			std::vector<double> mergeTwinMaxBits_; /**< 3 values: if set, every birth/death step tries mergeTwins, with this max L+R distance between the twin measurements at octave difference 1, 2, 3+ */
 			bool mergeLM_ = false; /**< every birth/death step, merge one pair of landmarks between which sampleDA switched a measurement */
+			double maxDisparityRatio_ = 0; /**< >0: a stereo measurement is a candidate for a landmark only if measured and predicted disparity differ by at most this factor. Beyond 2 a Gauss-Newton step can throw the landmark behind the camera */
+			bool splitKeepBirth_ = false; /**< splitLM never moves away the source landmark's own birth measurement, which sampleDA assumes it holds */
 			bool splitLM_ = false; /**< every birth/death step, move one landmark's detections at one octave to the landmark spawned by one of them */
 			bool mergeLog_ = false; /**< write merge_log.csv */
 			/** mergeMH: after the Gibbs sweeps, up to mergeMHTries landmark pairs within mergeMHRadius and mergeMHMaxBits descriptor bits
@@ -426,6 +457,7 @@ void print_map(const MapType & m)
 			bool fovFreezeOld_ = false; /**< with fovCacheTol: stop re-testing visibility from keyposes before minpose (changes results) */
 			/** Monocular measurement mode: "none" (baseline stereo-only), "additional" (Option 1: stereo + unmatched mono), "split" (Option 2: all mono, stereo only for birth) */
 			std::string monoMode_ = "none";
+			enum class Mono { NONE, ADDITIONAL, SPLIT } mono_ = Mono::NONE; /**< monoMode_ parsed by loadConfig; tested in the hot loops */
 			double monoPD_ = -1.0; /**< base per-camera monocular PD (<0: default 0.1 for additional, 0.2 for split) */
 			double monoLogKappa_ = -13.0; /**< clutter log-intensity for a single 2D monocular measurement */
 			Eigen::Matrix2d monoInfo_ = Eigen::Matrix2d::Identity(); /**< 2x2 pixel information matrix for monocular factors */
@@ -879,9 +911,9 @@ void print_map(const MapType & m)
 		}
 
 		/** monocular mode helpers */
-		bool useMono() const { return config.monoMode_ != "none"; }
-		bool isMonoAdditional() const { return config.monoMode_ == "additional"; }
-		bool isMonoSplit() const { return config.monoMode_ == "split"; }
+		bool useMono() const { return config.mono_ != Config::Mono::NONE; }
+		bool isMonoAdditional() const { return config.mono_ == Config::Mono::ADDITIONAL; }
+		bool isMonoSplit() const { return config.mono_ == Config::Mono::SPLIT; }
 		MeasType measType(const OrbslamPose &pose, int nz) const { return useMono() ? pose.meas_type[nz] : MeasType::STEREO; }
 		bool isMonoMeas(const OrbslamPose &pose, int nz) const { return useMono() && pose.meas_type[nz] != MeasType::STEREO; }
 		int numChannels() const { return isMonoAdditional() ? 3 : (isMonoSplit() ? 2 : 1); }
@@ -1331,6 +1363,7 @@ void print_map(const MapType & m)
 		struct IsamState
 		{
 			double weight;
+			WindowScore windowScore; /**< rescoreWindow */
 			std::shared_ptr<gtsam::ISAM2> isam;
 			gtsam::CowPtr<gtsam::Values> estimate;
 			gtsam::CowPtr<VectorGLMBComponent6D::OdometryIndexMap> odometry_indices;
@@ -1821,6 +1854,49 @@ void print_map(const MapType & m)
 		};
 		using VisitedMap = std::map<std::vector<VectorGLMBComponent6D::FrameBimap>, EstimateWeight, VisitedCmp>;
 		VisitedMap visited_;
+		std::vector<WindowScore> windowScores_; /**< rescoreWindow: per component, at the last calculateWeight */
+
+		std::vector<double> parentWeights_; /**< rescoreWindow: per component, weight of the hypothesis it was given, at the current minpose_ */
+		int scoredMinpose_ = -1, scoredMaxpose_ = -1; /**< rescoreWindow: window the stored weights refer to */
+
+		/** rescoreWindow, after the components are weighted: if the window moved, shift the stored weights to the new one and restart the search for the best */
+		void alignVisited()
+		{
+			if (minpose_ == scoredMinpose_ && maxpose_ == scoredMaxpose_)
+				return;
+			scoredMinpose_ = minpose_;
+			scoredMaxpose_ = maxpose_;
+			std::vector<double> change;
+			for (size_t i = 0; i < components_.size() && i < parentWeights_.size(); i++)
+				if (std::isfinite(components_[i].logweight_) && std::isfinite(parentWeights_[i]))
+					change.push_back(components_[i].logweight_ - parentWeights_[i]);
+			if (change.empty())
+				return;
+			std::nth_element(change.begin(), change.begin() + change.size() / 2, change.end());
+			const double shift = change[change.size() / 2];
+			for (auto &v : visited_)
+				v.second.weight += shift;
+			for (auto &s : isamCache_)
+				s.second.weight += shift;
+			// the best state (output, coverage) is the best of the current window, as without rescoreWindow
+			bestWeight_ = -std::numeric_limits<double>::infinity();
+		}
+
+		/** rescoreWindow: bring the stored weights to the current minpose_ */
+		void rescoreVisited()
+		{
+			auto isPermanent = [this](int k) { return isPermanentKeypose(k); };
+			double best = -std::numeric_limits<double>::infinity();
+			for (auto &v : visited_)
+			{
+				v.second.weight -= v.second.windowScore.advance(minpose_, isPermanent);
+				best = std::max(best, v.second.weight);
+			}
+			for (auto &s : isamCache_)
+				s.second.weight -= s.second.windowScore.advance(minpose_, isPermanent);
+			if (!visited_.empty())
+				bestWeight_ = best;
+		}
 		// hashes and weights of entries dropped by visitedPruneLogRatio that the maxWeightDifference
 		// rule would still keep; re-inserting one is refused as if the entry were still in visited_
 		std::unordered_map<uint64_t, double> visitedTombstones_;
@@ -2433,10 +2509,13 @@ void print_map(const MapType & m)
 						continue;
 					uint64_t h = daHash(comp.DA_bimap_);
 					if (needed.count(h) && !prevActive.count(h))
-						prevActive.emplace(h, IsamState{comp.logweight_, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
+						prevActive.emplace(h, IsamState{comp.logweight_, {}, comp.isam->fork(), comp.current_estimate, comp.odometry_indices, comp.landmark_edge_indices, comp.imu_indices});
 				}
 			}
 		}
+		parentWeights_.clear();
+		for (auto &da : da1s)
+			parentWeights_.push_back(da->second.weight);
 		// components are independent; the diagnostic csv and crossover stay sequential
 		#pragma omp parallel for schedule(dynamic) if (config.dumpIndeterminate_ == 0 && !config.doCrossover)
 		for (int i = 0; i < components_.size(); i++)
@@ -2580,6 +2659,11 @@ void print_map(const MapType & m)
 		}
 		startingStamp = vTimestampsCam[0];
 		nImages = vstrImageLeft.size();
+		if (config.iterationsPerFrame_ > 0)
+		{
+			config.numIterations_ = std::lround(config.iterationsPerFrame_ * nImages);
+			std::cout << "iterationsPerFrame: " << config.numIterations_ << " iterations for " << nImages << " frames\n";
+		}
 
 		cv::Mat imLeft, imRight;
 		cv::Mat imLeft_rect, imRight_rect;
@@ -2901,10 +2985,30 @@ void print_map(const MapType & m)
 		}
 	}
 
+	/** the yaml root, remembering which keys were looked up */
+	struct TrackedYaml
+	{
+		const YAML::Node root;
+		std::set<std::string> used;
+		const YAML::Node operator[](const std::string &key)
+		{
+			used.insert(key);
+			return root[key];
+		}
+		std::vector<std::string> unused() const
+		{
+			std::vector<std::string> keys;
+			for (const auto &kv : root)
+				if (!used.count(kv.first.as<std::string>()))
+					keys.push_back(kv.first.as<std::string>());
+			return keys;
+		}
+	};
+
 	void VectorGLMBSLAM6D::loadConfig(std::string filename)
 	{
 
-		YAML::Node node = YAML::LoadFile(filename);
+		TrackedYaml node{YAML::LoadFile(filename), {}};
 
 		config.MeasurementLikelihoodThreshold_ =
 			node["MeasurementLikelihoodThreshold"].as<double>();
@@ -2918,6 +3022,8 @@ void print_map(const MapType & m)
 		config.numLandmarks_ = node["numLandmarks"].as<int>();
 		config.numGibbs_ = node["numGibbs"].as<int>();
 		config.numIterations_ = node["numIterations"].as<int>();
+		if (node["iterationsPerFrame"])
+			config.iterationsPerFrame_ = node["iterationsPerFrame"].as<double>();
 		config.numLevenbergIterations_ = node["numLevenbergIterations"].as<int>();
 		config.xlim_.push_back(node["xlim"][0].as<double>());
 		config.xlim_.push_back(node["xlim"][1].as<double>());
@@ -2940,6 +3046,10 @@ void print_map(const MapType & m)
 			config.fovCacheVerify_ = node["fovCacheVerify"].as<bool>();
 		if (node["predictScale"])
 			config.predictScale_ = node["predictScale"].as<bool>();
+		if (node["rescoreWindow"])
+			config.rescoreWindow_ = node["rescoreWindow"].as<bool>();
+		if (config.rescoreWindow_ && node["visHMM"])
+			throw std::runtime_error("rescoreWindow does not support visHMM (its detection terms are per landmark, not per frame)");
 		if (node["visitedMaxEntries"])
 			config.visitedMaxEntries_ = node["visitedMaxEntries"].as<size_t>();
 		if (node["rebuildIsamOnResample"])
@@ -2994,6 +3104,10 @@ void print_map(const MapType & m)
 			config.twinDiag_ = node["twinDiag"].as<bool>();
 		if (node["mergeLM"])
 			config.mergeLM_ = node["mergeLM"].as<bool>();
+		if (node["maxDisparityRatio"])
+			config.maxDisparityRatio_ = node["maxDisparityRatio"].as<double>();
+		if (node["splitKeepBirth"])
+			config.splitKeepBirth_ = node["splitKeepBirth"].as<bool>();
 		if (node["splitLM"])
 			config.splitLM_ = node["splitLM"].as<bool>();
 		if (node["mergeLog"])
@@ -3132,6 +3246,7 @@ void print_map(const MapType & m)
 			config.monoMode_ = node["monoMode"].as<std::string>();
 		if (config.monoMode_ != "none" && config.monoMode_ != "additional" && config.monoMode_ != "split")
 			throw std::runtime_error("unknown monoMode " + config.monoMode_ + " (expected none, additional, or split)");
+		config.mono_ = config.monoMode_ == "none" ? Config::Mono::NONE : (config.monoMode_ == "split" ? Config::Mono::SPLIT : Config::Mono::ADDITIONAL);
 		if (useMono() && visHMM())
 			throw std::runtime_error("visHMM is not supported with monoMode != none");
 		if (node["monoPD"])
@@ -3444,6 +3559,18 @@ void print_map(const MapType & m)
 
 		orbExtractorInvScaleFactors = mpORBextractorLeft->GetInverseScaleFactors();
 		orbExtractorScaleFactors = mpORBextractorLeft->GetScaleFactors();
+
+		// a key nothing read is a typo, a key of another version, or an option of a mode that is off
+		const bool strict = node["strictConfig"] && node["strictConfig"].as<bool>();
+		std::string unusedKeys;
+		for (auto &key : node.unused())
+			unusedKeys += " " + key;
+		if (!unusedKeys.empty())
+		{
+			if (strict)
+				throw std::runtime_error("config keys not used:" + unusedKeys);
+			std::cerr << termcolor::yellow << "WARNING: config keys not used:" << unusedKeys << termcolor::reset << "\n";
+		}
 	}
 
 	double VectorGLMBSLAM6D::distance(PoseType *pose, PointType *lm)
@@ -4054,6 +4181,9 @@ void print_map(const MapType & m)
 				bestVisited = std::max(bestVisited, v.second.weight);
 		}
 		// if (iteration_ % 15 == 0)
+		windowScores_.resize(components_.size());
+		if (config.rescoreWindow_)
+			rescoreVisited();
 		if (visited_.size() > 0)
 		{
 			sampleComponents();
@@ -4267,6 +4397,7 @@ void print_map(const MapType & m)
 
 			EstimateWeight to_insert;
 			to_insert.weight = c.logweight_;
+			to_insert.windowScore = windowScores_[i];
 			to_insert.trajectory.resize(c.poses_.size() );
 			to_insert.estimate = c.current_estimate.read();
 			int max_detection_time_ = std::max(maxpose_ - 1, 0);
@@ -4317,6 +4448,9 @@ void print_map(const MapType & m)
 			pending[i] = {true, std::move(pair), pairHash};
 		}
 
+		if (config.rescoreWindow_)
+			alignVisited();
+
 		for (int i = 0; i < components_.size(); i++)
 		{
 			if (!pending[i].valid)
@@ -4346,7 +4480,7 @@ void print_map(const MapType & m)
 					auto isamSnap = config.isamPersistentSharing_
 										? c.isam->fork()
 										: std::make_shared<gtsam::ISAM2>(*c.isam);
-					state = {c.logweight_, std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
+					state = {c.logweight_, windowScores_[i], std::move(isamSnap), c.current_estimate, c.odometry_indices, c.landmark_edge_indices, c.imu_indices};
 				}
 			}
 
@@ -4461,8 +4595,19 @@ void print_map(const MapType & m)
 		double info_logw =0;
 		double descriptor_logw=0;
 		double scale_logw=0;
-		for (int k = 0; k < c.poses_.size(); k++)
+		WindowScore window;
+		window.start = minpose_;
+		if (config.rescoreWindow_)
+			window.perFrame.assign(std::max(0, maxpose_ - minpose_), 0.0);
+		double sumBefore = 0;
+		for (int k = 0; k <= (int)c.poses_.size(); k++)
 		{
+			const double sum = pd_logw + kappa_logw + info_logw + descriptor_logw + scale_logw;
+			if (k > minpose_ && k <= minpose_ + (int)window.perFrame.size())
+				window.perFrame[k - 1 - minpose_] = sum - sumBefore;
+			sumBefore = sum;
+			if (k == (int)c.poses_.size())
+				break;
 			if(!c.poses_[k].isKeypose){
 				continue;
 			}
@@ -4666,6 +4811,12 @@ void print_map(const MapType & m)
 		}
 		logw += lm_exist_w;
 		double chi_logw=- c.isam->getFactorsUnsafe().error(c.current_estimate.read());
+		for (int i = 0; i < (int)window.perFrame.size(); i++)
+			for (auto &a : c.DA_bimap_[minpose_ + i].left)
+				if (c.poses_[minpose_ + i].Z_[a.first])
+					window.perFrame[i] -= c.poses_[minpose_ + i].Z_[a.first]->error(c.current_estimate.read());
+		if (config.rescoreWindow_ && windowScores_.size() == components_.size())
+			windowScores_[&c - &components_[0]] = std::move(window);
 		// Laplace term -0.5*log det(H). The Bayes tree is whitened, so H = R^T R and
 		// log det(H) = 2 * sum over cliques of log det(R_clique).
 		if (config.isamPersistentSharing_)
@@ -5293,7 +5444,7 @@ void print_map(const MapType & m)
 						match = true;
 					if (match)
 					{
-						if (useMono() && isBirthMeas(src, c.poses_[*kIt], mnz))
+						if ((useMono() || config.splitKeepBirth_) && isBirthMeas(src, c.poses_[*kIt], mnz))
 							takesSrcBirth = true;
 						moves.push_back({*kIt, mnz});
 					}
@@ -7522,6 +7673,12 @@ void print_map(const MapType & m)
 						auto &z = pose.stereo_points[nz];
 						if (std::abs(z.uL() - predictedZ.uL()) > stereoGate || std::abs(z.v() - predictedZ.v()) > stereoGate)
 							return;
+						if (config.maxDisparityRatio_ > 0)
+						{
+							const double measured = z.uL() - z.uR(), predicted = predictedZ.uL() - predictedZ.uR();
+							if (measured > config.maxDisparityRatio_ * predicted || predicted > config.maxDisparityRatio_ * measured)
+								return;
+						}
 						error_scalar = (z - predictedZ).vector().norm();
 					}
 					else
